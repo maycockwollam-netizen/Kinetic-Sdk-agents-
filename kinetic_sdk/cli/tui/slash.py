@@ -200,6 +200,17 @@ def _cmd_skills(screen: "ChatScreen", _arg: str) -> None:
     screen.show_markdown("\n".join(lines))
 
 
+def _cmd_connect(screen: "ChatScreen", arg: str) -> None:
+    """Configure an AI provider (open the setup modal, status, or disconnect)."""
+    verb = (arg or "").strip().lower()
+    if verb == "status":
+        screen.show_connect_status()
+    elif verb == "disconnect":
+        screen.kinetic_app.disconnect_connection()
+    else:
+        screen.open_connect()
+
+
 def _cmd_mcp(screen: "ChatScreen", _arg: str) -> None:
     """List MCP servers from <cwd>/.kinetic/mcp.json."""
     from kinetic_sdk.mcp import MCPServerConfig, MCPServerRegistry
@@ -254,6 +265,7 @@ def run_slash(screen: "ChatScreen", text: str) -> bool:
 
 
 SLASH_COMMANDS: dict[str, Handler] = {
+    "/connect": _cmd_connect,
     "/help": _cmd_help,
     "/exit": _cmd_exit,
     "/quit": _cmd_exit,

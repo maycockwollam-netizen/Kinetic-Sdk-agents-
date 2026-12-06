@@ -64,6 +64,19 @@ Screen { background: #19161f; color: #e8e6ef; }
 #confirm-buttons Button { margin: 0 1; }
 #question-input { margin: 1 0; }
 
+#connect-card { width: 70; max-width: 94%; height: auto; border: thick #a78bfa; background: #221d2f; padding: 0 2; }
+#connect-title { text-style: bold; color: #a78bfa; padding-top: 1; }
+#connect-subtitle { color: #8d88a0; }
+.field-label { text-style: bold; color: #a78bfa; margin-top: 1; }
+#connect-provider { margin-top: 0; }
+#api-row { height: auto; }
+#api-row #connect-api-key { width: 1fr; }
+#connect-toggle { width: 10; margin-left: 1; }
+#connect-base-url, #connect-model { margin-top: 0; }
+#connect-status { margin-top: 0; }
+#connect-buttons { height: auto; align: center middle; margin-top: 1; margin-bottom: 1; }
+#connect-buttons Button { margin: 0 1; }
+
 /* Responsive layout is handled in ChatScreen.on_resize (width thresholds) so
    the behaviour is deterministic and testable without @media query support. */
 """
@@ -82,10 +95,14 @@ class KineticTuiApp(App[None]):
         create_agent: AgentFactory | None = None,
         session_id: str | None = None,
         plan_mode: bool = False,
+        connection: dict[str, Any] | None = None,
     ) -> None:
         super().__init__()
         self.session_id = session_id or "default"
         self.plan_mode = plan_mode
+        #: Live provider connection (model / api_key / base_url). Read by the
+        #: agent factory on every (re)build; updated by ``/connect``.
+        self.connection: dict[str, Any] = dict(connection or {})
         self.bridge = AgentBridge(self)
 
         self._factory: AgentFactory
@@ -114,6 +131,40 @@ class KineticTuiApp(App[None]):
     ) -> Any:
         """Build (or rebuild) the live agent through the injected factory."""
         return self._factory(self.bridge, session_id=session_id or self.session_id, model=model)
+
+    def agent_config_provider(self) -> str:
+        """The provider name recorded in config (``/connect`` prefill)."""
+        from kinetic_sdk.cli import main as cli_main
+
+        return str(cli_main.get_config("provider", ""))
+
+    def switch_connection(
+        self, model: str, base_url: str | None = None, api_key: str | None = None
+    ) -> None:
+        """Update the live connection and rebuild the agent (session preserved).
+
+        ``api_key=None`` keeps whatever the key store/env provides; pass ``""``
+        to explicitly disconnect (mock fallback).
+        """
+        self.connection["model"] = model
+        self.connection["base_url"] = base_url or ""
+        if api_key is not None:
+            self.connection["api_key"] = api_key
+        self.chat_screen.rebuild_agent(model=model)
+
+    # --- provider setup ---------------------------------------------------
+
+    def open_connect(self) -> None:
+        """Push the ``/connect`` provider-setup modal (UI thread)."""
+        from kinetic_sdk.cli.tui.connect_screen import ConnectScreen
+
+        self.push_screen(ConnectScreen(self))
+
+    def disconnect_connection(self) -> None:
+        """Drop the active API key (force mock); the saved secret is kept."""
+        self.connection["api_key"] = ""
+        self.chat_screen.rebuild_agent(model=self.connection.get("model"))
+        self.chat_screen.show_system("disconnected — using the mock LLM. Saved API key retained.")
 
     # --- screen navigation ------------------------------------------------
 

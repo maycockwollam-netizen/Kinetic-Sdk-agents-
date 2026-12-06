@@ -267,6 +267,32 @@ class ChatScreen(Screen[None]):
             agent.state = new_state
             self.show_system("context compacted")
 
+    # --- /connect ----------------------------------------------------------
+
+    def open_connect(self) -> None:
+        """Open the provider-setup modal (via the app, UI thread)."""
+        self.kinetic_app.open_connect()
+
+    def show_connect_status(self) -> None:
+        """Report the current provider/model without revealing the key."""
+        from kinetic_sdk.cli import main as cli_main
+        from kinetic_sdk.cli import secrets
+        from kinetic_sdk.cli.tui.connect_screen import infer_provider
+
+        model = str(cli_main.get_config("model", ""))
+        base = str(cli_main.get_config("base_url", ""))
+        provider = str(cli_main.get_config("provider", ""))
+        if not provider:
+            provider = infer_provider(model, base)
+        active = str(self.kinetic_app.connection.get("model", model) or "")
+        key_state = "set (masked)" if secrets.keys_have_secret("api_key") else "not stored"
+        self.show_markdown(
+            f"**provider:** {provider or '(none)'}\n\n"
+            f"**active model:** {active or '(none)'}\n\n"
+            f"**base url:** {base or '(provider default)'}\n\n"
+            f"**api key:** {key_state}"
+        )
+
     # --- UI callbacks (called by the bridge on the UI thread) -------------
 
     def ui_run_started(self) -> None:

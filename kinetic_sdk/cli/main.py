@@ -12,6 +12,7 @@ from typing import Any, Callable, cast
 from kinetic_sdk.agent.agent import Agent
 from kinetic_sdk.ask_user import AskUserTool
 from kinetic_sdk.cli import ui as tui
+from kinetic_sdk.cli.secrets import load_secret, save_secret
 from kinetic_sdk.codemap import CodebaseMapTool
 from kinetic_sdk.conversation.store import JsonFileConversationStore
 from kinetic_sdk.files import (
@@ -74,6 +75,16 @@ def save_config(key: str, value: str) -> None:
     data[key] = value
     CONFIG_FILE.write_text(json.dumps(data, indent=2), encoding="utf-8")
     print(f"Saved {key} to {CONFIG_FILE}")
+
+
+def delete_config(key: str) -> None:
+    """Remove a key from the global config file (best-effort)."""
+    if not CONFIG_FILE.exists():
+        return
+    data = _load_json(CONFIG_FILE)
+    if key in data:
+        del data[key]
+        CONFIG_FILE.write_text(json.dumps(data, indent=2), encoding="utf-8")
 
 
 def load_config() -> dict[str, Any]:
@@ -170,7 +181,12 @@ def build_agent(
 ) -> Agent:
     model = model or str(get_config("model", DEFAULT_MODEL))
     llm: LLMClient
-    api_key = api_key or get_config("api_key", os.environ.get("OPENAI_API_KEY"))
+    # api_key=None resolves from the secret store, then config, then env;
+    # api_key="" explicitly disables the key (forces the mock fallback).
+    if api_key is None:
+        api_key = load_secret("api_key") or get_config(
+            "api_key", os.environ.get("OPENAI_API_KEY")
+        )
     base_url = base_url or get_config("base_url")
 
     root = Path(workspace_root) if workspace_root else Path.cwd()
@@ -385,15 +401,26 @@ def cmd_session(args: argparse.Namespace) -> int:
 
 
 def cmd_chat(model: str | None, api_key: str | None, base_url: str | None, verify: bool, auto_yes: bool, safe: bool, stream: bool, session_id: str | None = None, plan_mode: bool = False) -> int:
-    init_model = model
     init_session = session_id
+
+    # The TUI's live connection. ``model``/``base_url`` default to whatever
+    # was passed / configured; ``api_key`` is only pinned here when the user
+    # passed ``--api-key``, otherwise build_agent resolves it from the secret
+    # store / config / env (and ``/connect`` updates this dict at runtime).
+    connection: dict[str, Any] = {
+        "model": model or str(get_config("model", DEFAULT_MODEL)),
+        "base_url": base_url or get_config("base_url"),
+    }
+    if api_key:
+        connection["api_key"] = api_key
 
     def _tui_create_agent(bridge, *, session_id: str | None = None, model: str | None = None) -> Agent:
         """Build an agent wired to the TUI bridge (confirm modal + input hook)."""
+        conn = bridge.app.connection
         return build_agent(
-            model=model or init_model,
-            api_key=api_key,
-            base_url=base_url,
+            model=model or conn.get("model") or str(get_config("model", DEFAULT_MODEL)),
+            api_key=conn.get("api_key", None),
+            base_url=conn.get("base_url"),
             auto_yes=auto_yes,
             safe=safe,
             session_id=session_id if session_id is not None else init_session,
@@ -410,6 +437,7 @@ def cmd_chat(model: str | None, api_key: str | None, base_url: str | None, verif
             create_agent=_tui_create_agent,
             session_id=session_id,
             plan_mode=plan_mode,
+            connection=connection,
         ).run()
         return 0
 
@@ -504,7 +532,7 @@ def cmd_serve(
         {
             "model": model or str(get_config("model", DEFAULT_MODEL)),
             "base_url": base_url or get_config("base_url") or "",
-            "api_key": api_key or get_config("api_key", os.environ.get("OPENAI_API_KEY")) or "",
+            "api_key": api_key or load_secret("api_key") or get_config("api_key", os.environ.get("OPENAI_API_KEY")) or "",
         },
         secret_keys={"api_key"},
     )
@@ -562,6 +590,11 @@ def cmd_config(args: argparse.Namespace) -> int:
             print("Usage: kinetic config --set key=value")
             return 1
         key, value = args.set.split("=", 1)
+        if key == "api_key":
+            # Credentials never live in config.json (it may be shared / committed).
+            path = save_secret("api_key", value)
+            print(f"Saved api_key to {path}")
+            return 0
         save_config(key, value)
         return 0
     if args.get:
