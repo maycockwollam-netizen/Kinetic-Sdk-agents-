@@ -101,11 +101,14 @@ def _cmd_config(screen: "ChatScreen", _arg: str) -> None:
 
 
 def _cmd_model(screen: "ChatScreen", arg: str) -> None:
-    """Switch the model: `/model <name>`."""
+    """Switch the model: `/model <name>` (manual) or `/model auto` (route)."""
     if not arg:
         screen.show_system(f"model: {screen.kinetic_app.agent.llm.model}")
         return
-    screen.set_model(arg)
+    if arg.strip().lower() == "auto":
+        screen.kinetic_app.route_task("")
+        return
+    screen.set_model(arg.strip())
 
 
 def _cmd_models(screen: "ChatScreen", _arg: str) -> None:
@@ -201,14 +204,53 @@ def _cmd_skills(screen: "ChatScreen", _arg: str) -> None:
 
 
 def _cmd_connect(screen: "ChatScreen", arg: str) -> None:
-    """Configure an AI provider (open the setup modal, status, or disconnect)."""
-    verb = (arg or "").strip().lower()
+    """Configure AI providers: modal, status, profiles, use, disconnect."""
+    verb, _, rest = arg.partition(" ")
+    verb = (verb or "").strip().lower()
+    rest = rest.strip()
     if verb == "status":
         screen.show_connect_status()
     elif verb == "disconnect":
         screen.kinetic_app.disconnect_connection()
+    elif verb in ("profiles", "list"):
+        manager = screen.kinetic_app.provider_manager()
+        profiles = manager.profiles.all()
+        if not profiles:
+            screen.show_system("no saved provider profiles — use /connect to create one")
+            return
+        lines = ["**provider profiles**", ""]
+        default = manager.profiles.default()
+        for p in profiles:
+            marker = " *" if default is not None and p.name == default.name else ""
+            fav = " ★" if p.favorite else ""
+            lines.append(f"- `{p.name}`{marker} — {p.provider} · {p.model}{fav}")
+        lines.append("")
+        lines.append("activate with `/connect use <name>`")
+        screen.show_markdown("\n".join(lines))
+    elif verb in ("use", "switch"):
+        if not rest:
+            screen.show_system("usage: /connect use <name>")
+            return
+        screen.kinetic_app.activate_profile(rest)
     else:
         screen.open_connect()
+
+
+def _cmd_palette(screen: "ChatScreen", _arg: str) -> None:
+    """Open the command palette (Ctrl+P)."""
+    screen.kinetic_app.open_palette()
+
+
+def _cmd_trace(screen: "ChatScreen", arg: str) -> None:
+    """Show the execution trace of a run (`/trace [run_id]`)."""
+    store = screen.kinetic_app.trace_store
+    payload = store.get(arg.strip()) if arg.strip() else store.last()
+    if payload is None:
+        screen.show_system("no execution trace yet — run a task first")
+        return
+    from kinetic_sdk.observability.execution_trace import render_trace_markdown
+
+    screen.show_markdown(render_trace_markdown(payload))
 
 
 def _cmd_mcp(screen: "ChatScreen", _arg: str) -> None:
@@ -266,6 +308,8 @@ def run_slash(screen: "ChatScreen", text: str) -> bool:
 
 SLASH_COMMANDS: dict[str, Handler] = {
     "/connect": _cmd_connect,
+    "/palette": _cmd_palette,
+    "/trace": _cmd_trace,
     "/help": _cmd_help,
     "/exit": _cmd_exit,
     "/quit": _cmd_exit,

@@ -431,6 +431,7 @@ def cmd_chat(model: str | None, api_key: str | None, base_url: str | None, verif
         )
 
     if _tui_available():
+        from kinetic_sdk.cli import secrets
         from kinetic_sdk.cli.tui import KineticTuiApp
 
         KineticTuiApp(
@@ -438,6 +439,7 @@ def cmd_chat(model: str | None, api_key: str | None, base_url: str | None, verif
             session_id=session_id,
             plan_mode=plan_mode,
             connection=connection,
+            trace_path=str(secrets.CONFIG_DIR / "traces.jsonl"),
         ).run()
         return 0
 
@@ -886,6 +888,31 @@ def cmd_logs(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_trace(args: argparse.Namespace) -> int:
+    """Show execution traces (default ~/.kinetic/traces.jsonl, last run)."""
+    from kinetic_sdk.observability.execution_trace import (
+        TraceStore,
+        render_trace_markdown,
+    )
+
+    path = Path(getattr(args, "path", None) or (CONFIG_DIR / "traces.jsonl"))
+    entries = TraceStore.read(path)
+    if not entries:
+        tui.print_system(f"no execution traces at {path}")
+        return 0
+    run_id = getattr(args, "run_id", None)
+    if run_id:
+        entries = [e for e in entries if e.get("run_id") == run_id]
+        if not entries:
+            tui.print_error(f"no trace for run {run_id!r}")
+            return 1
+    limit = int(getattr(args, "lines", 1))
+    for entry in entries[-limit:]:
+        print(render_trace_markdown(entry))
+        print("---")
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(prog="kinetic", description="Kinetic AI coding agent CLI")
     sub = parser.add_subparsers(dest="command")
@@ -962,6 +989,11 @@ def main() -> int:
     p_logs.add_argument("--path", default=None, help="Audit JSONL path")
     p_logs.add_argument("--lines", type=int, default=20, help="Number of lines to show")
 
+    p_trace = sub.add_parser("trace", help="Show execution traces")
+    p_trace.add_argument("run_id", nargs="?", default=None, help="Run id (default: last)")
+    p_trace.add_argument("--path", default=None, help="Traces JSONL path")
+    p_trace.add_argument("--lines", type=int, default=1, help="Number of traces to show")
+
     args, unknown = parser.parse_known_args()
 
     if args.command == "run":
@@ -996,6 +1028,8 @@ def main() -> int:
         return cmd_skills(args)
     if args.command == "logs":
         return cmd_logs(args)
+    if args.command == "trace":
+        return cmd_trace(args)
 
     if unknown and not unknown[0].startswith("-"):
         task = " ".join(unknown)
