@@ -33,7 +33,7 @@ jobs:
           python-version: "3.11"
 
       - name: Install dependencies
-        run: pip install -e ".[dev,llm,tokens]"
+        run: pip install -e ".[dev,llm,tokens,ui]"
 
       - name: Type check
         run: mypy
@@ -53,7 +53,7 @@ jobs:
           python-version: ${{ matrix.python-version }}
 
       - name: Install dependencies
-        run: pip install -e ".[dev,llm,tokens]"
+        run: pip install -e ".[dev,llm,tokens,ui]"
 
       - name: Run tests
         run: pytest -q
