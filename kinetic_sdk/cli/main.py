@@ -7,7 +7,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, cast
 
 from kinetic_sdk.agent.agent import Agent
 from kinetic_sdk.ask_user import AskUserTool
@@ -22,7 +22,7 @@ from kinetic_sdk.files import (
     GrepTool,
 )
 from kinetic_sdk.git import GitTool
-from kinetic_sdk.hooks import HookContext, HookPoint, HookRegistry, HookResult
+from kinetic_sdk.hooks import Hook, HookContext, HookPoint, HookRegistry, HookResult
 from kinetic_sdk.llm.client import LiteLLMClient, LLMClient
 from kinetic_sdk.memory import InMemoryMemory, JsonFileMemory, MemoryTool
 from kinetic_sdk.observability import InMemoryObservabilityLogger
@@ -164,6 +164,9 @@ def build_agent(
     stream_logger: bool = False,
     session_id: str | None = None,
     plan_mode: bool = False,
+    confirm_hook: Callable[[HookContext], HookResult | None] | None = None,
+    before_tool_hook: Callable[[HookContext], HookResult | None] | None = None,
+    ask_handler: Callable[[str], str] | None = None,
 ) -> Agent:
     model = model or str(get_config("model", DEFAULT_MODEL))
     llm: LLMClient
@@ -175,12 +178,13 @@ def build_agent(
     todo_store = InMemoryTodoStore()
     mem_path = PROJECT_DIR / "memory.json"
 
-    def _ask_handler(question: str) -> str:
+    def _ask_handler_default(question: str) -> str:
         try:
             return input(f"[ask_user] {question}\n> ")
         except (EOFError, KeyboardInterrupt):
             return ""
 
+    ask = ask_handler if ask_handler is not None else _ask_handler_default
     tools = [
         TerminalTool(),
         GitTool(),
@@ -193,7 +197,7 @@ def build_agent(
         MemoryTool(InMemoryMemory()),
         TodoWriteTool(todo_store),
         TodoReadTool(todo_store),
-        AskUserTool(handler=_ask_handler),
+        AskUserTool(handler=ask),
     ]
 
     if mem_path.exists():
@@ -229,7 +233,12 @@ def build_agent(
         policy = PermissivePolicy()
 
     hooks = HookRegistry()
-    hooks.register(HookPoint.ON_PERMISSION_CHECK, _confirm_hook_factory(auto_yes))
+    hooks.register(
+        HookPoint.ON_PERMISSION_CHECK,
+        cast("Hook", confirm_hook if confirm_hook is not None else _confirm_hook_factory(auto_yes)),
+    )
+    if before_tool_hook is not None:
+        hooks.register(HookPoint.BEFORE_TOOL_CALL, cast("Hook", before_tool_hook))
 
     obs = InMemoryObservabilityLogger() if stream_logger else None
     store: JsonFileConversationStore | None = None
@@ -376,12 +385,35 @@ def cmd_session(args: argparse.Namespace) -> int:
 
 
 def cmd_chat(model: str | None, api_key: str | None, base_url: str | None, verify: bool, auto_yes: bool, safe: bool, stream: bool, session_id: str | None = None, plan_mode: bool = False) -> int:
-    agent = build_agent(model=model, api_key=api_key, base_url=base_url, auto_yes=auto_yes, safe=safe, session_id=session_id, plan_mode=plan_mode)
-    if _tui_available():
-        from kinetic_sdk.cli.tui_app import KineticTuiApp
+    init_model = model
+    init_session = session_id
 
-        KineticTuiApp(agent).run()
+    def _tui_create_agent(bridge, *, session_id: str | None = None, model: str | None = None) -> Agent:
+        """Build an agent wired to the TUI bridge (confirm modal + input hook)."""
+        return build_agent(
+            model=model or init_model,
+            api_key=api_key,
+            base_url=base_url,
+            auto_yes=auto_yes,
+            safe=safe,
+            session_id=session_id if session_id is not None else init_session,
+            plan_mode=plan_mode,
+            confirm_hook=None if auto_yes else bridge.confirmation_hook,
+            before_tool_hook=bridge.capture_input_hook,
+            ask_handler=bridge.app.ask_user,
+        )
+
+    if _tui_available():
+        from kinetic_sdk.cli.tui import KineticTuiApp
+
+        KineticTuiApp(
+            create_agent=_tui_create_agent,
+            session_id=session_id,
+            plan_mode=plan_mode,
+        ).run()
         return 0
+
+    agent = build_agent(model=model, api_key=api_key, base_url=base_url, auto_yes=auto_yes, safe=safe, session_id=session_id, plan_mode=plan_mode)
     tui.print_banner()
     while True:
         try:
@@ -709,6 +741,118 @@ def cmd_version() -> int:
     return 0
 
 
+# --- group commands: models / mcp / skills / logs --------------------------
+
+MODEL_PRESETS = [
+    "gpt-4o",
+    "gpt-4o-mini",
+    "claude-3-5-sonnet",
+    "claude-3-5-haiku",
+    "openai/openhands/glm-5.2",
+]
+
+
+def cmd_models(args: argparse.Namespace) -> int:
+    """List known models (`models list`) or set the active one (`models set X`)."""
+    action = getattr(args, "models_action", None)
+    if action == "set":
+        name = getattr(args, "model_name", "")
+        if not name:
+            tui.print_error("usage: kinetic models set <name>")
+            return 1
+        save_config("model", name)
+        tui.print_ok(f"current model set to {name}")
+        return 0
+    current = str(get_config("model", DEFAULT_MODEL))
+    tui.print_system(f"current model: {current}")
+    for model in MODEL_PRESETS:
+        marker = "  ← active" if model == current else ""
+        tui.print_ok(f"  {model}{marker}")
+    tui.print_system("switch with: kinetic models set <name>")
+    return 0
+
+
+def cmd_mcp(args: argparse.Namespace) -> int:
+    """List MCP servers declared in cwd/.kinetic/mcp.json."""
+    path = Path(getattr(args, "config", None) or PROJECT_DIR / "mcp.json")
+    if not path.exists():
+        tui.print_system(f"no mcp config at {path}")
+        return 0
+    from kinetic_sdk.mcp import MCPServerConfig, MCPServerRegistry
+    from kinetic_sdk.secret import SecretRegistry
+
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        tui.print_error(f"mcp config unreadable: {exc}")
+        return 1
+    servers = payload if isinstance(payload, list) else payload.get("servers", [])
+    registry = MCPServerRegistry(secrets=SecretRegistry())
+    for entry in servers:
+        name = entry.get("name")
+        if not name:
+            continue
+        if entry.get("url"):
+            registry.register(name, MCPServerConfig.sse(entry["url"], entry.get("headers") or {}))
+        else:
+            registry.register(
+                name,
+                MCPServerConfig.stdio(
+                    entry.get("command", "true"),
+                    entry.get("args") or [],
+                    entry.get("env") or {},
+                ),
+            )
+    if not registry.registered_names():
+        tui.print_system("mcp.json has no servers")
+        return 0
+    tui.print_system("MCP servers:")
+    for name in registry.registered_names():
+        tui.print_ok(f"  {name}")
+    tui.print_system("servers are registered lazily — they connect when a tool runs.")
+    return 0
+
+
+def cmd_skills(args: argparse.Namespace) -> int:
+    """List skills discovered from a directory (default cwd/.kinetic/skills)."""
+    root = Path(getattr(args, "path", None) or (Path.cwd() / ".kinetic" / "skills"))
+    if not root.is_dir():
+        tui.print_error(f"not a directory: {root}")
+        return 1
+    from kinetic_sdk.skills.loader import FileSystemSkillLoader
+
+    try:
+        skills = FileSystemSkillLoader(str(root)).discover()
+    except Exception as exc:  # noqa: BLE001 - surface scanning problems
+        tui.print_error(f"skill scan failed: {exc}")
+        return 1
+    if not skills:
+        tui.print_system("no skills found")
+        return 0
+    tui.print_system(f"skills in {root}:")
+    for skill in sorted(skills, key=lambda s: s.name):
+        tui.print_ok(f"  {skill.name} — {skill.description[:80]}")
+    return 0
+
+
+def cmd_logs(args: argparse.Namespace) -> int:
+    """Tail the JSONL audit log (default cwd/.kinetic/logs/audit.jsonl)."""
+    default_path = PROJECT_DIR / "logs" / "audit.jsonl"
+    path = Path(getattr(args, "path", None) or default_path)
+    limit = int(getattr(args, "lines", 20))
+    if not path.exists():
+        tui.print_system(f"no audit log at {path}")
+        return 0
+    lines = path.read_text(encoding="utf-8").splitlines()
+    for line in lines[-limit:]:
+        try:
+            entry = json.loads(line)
+            print(json.dumps(entry, ensure_ascii=False, default=str))
+        except json.JSONDecodeError:
+            print(line)
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(prog="kinetic", description="Kinetic AI coding agent CLI")
     sub = parser.add_subparsers(dest="command")
@@ -769,6 +913,22 @@ def main() -> int:
     _sess_delete = sess_sub.add_parser("delete", help="Delete a session")
     _sess_delete.add_argument("session_id")
 
+    p_models = sub.add_parser("models", help="Manage models")
+    models_sub = p_models.add_subparsers(dest="models_action")
+    models_sub.add_parser("list", help="List known models")
+    _p_models_set = models_sub.add_parser("set", help="Set the active model")
+    _p_models_set.add_argument("model_name")
+
+    p_mcp = sub.add_parser("mcp", help="Manage MCP servers")
+    p_mcp.add_argument("--config", default=None, help="Path to mcp config JSON")
+
+    p_skills = sub.add_parser("skills", help="List skills from a directory")
+    p_skills.add_argument("path", nargs="?", default=None, help="Skills directory")
+
+    p_logs = sub.add_parser("logs", help="View execution logs")
+    p_logs.add_argument("--path", default=None, help="Audit JSONL path")
+    p_logs.add_argument("--lines", type=int, default=20, help="Number of lines to show")
+
     args, unknown = parser.parse_known_args()
 
     if args.command == "run":
@@ -795,6 +955,14 @@ def main() -> int:
         return cmd_diff(args.path)
     if args.command == "doctor":
         return cmd_doctor()
+    if args.command == "models":
+        return cmd_models(args)
+    if args.command == "mcp":
+        return cmd_mcp(args)
+    if args.command == "skills":
+        return cmd_skills(args)
+    if args.command == "logs":
+        return cmd_logs(args)
 
     if unknown and not unknown[0].startswith("-"):
         task = " ".join(unknown)

@@ -1,0 +1,166 @@
+"""The Kinetic Textual application.
+
+Composition: splash screen → one persistent :class:`ChatScreen`. The app owns
+the :class:`AgentBridge` (and therefore the live Agent); everything else in
+``tui.widgets`` / ``tui.screens`` is presentation only.
+"""
+
+from __future__ import annotations
+
+from typing import Any, Protocol, runtime_checkable
+
+from textual.app import App
+
+from kinetic_sdk.cli.tui.integration.bridge import AgentBridge
+from kinetic_sdk.cli.tui.integration.permission import AskRequest
+from kinetic_sdk.cli.tui.screens import (
+    ChatScreen,
+    ConfirmScreen,
+    QuestionScreen,
+    SplashScreen,
+)
+
+SPLASH_NAME = "kinetic"
+
+
+@runtime_checkable
+class AgentFactory(Protocol):
+    """``(bridge, *, session_id, model) -> Agent`` — the app's only builder."""
+
+    def __call__(
+        self,
+        bridge: AgentBridge,
+        *,
+        session_id: str | None = None,
+        model: str | None = None,
+    ) -> Any: ...
+
+
+CSS = """
+Screen { background: #19161f; color: #e8e6ef; }
+
+#kinetic-header { height: 1; dock: top; background: #241f30; }
+#status-bar { height: 1; dock: bottom; background: #241f30; }
+
+#main-layout { layout: horizontal; height: 1fr; width: 100%; }
+
+#sidebar { width: 26; height: 1fr; border-right: solid #352e42; background: #1f1b28; overflow-y: auto; }
+#sidebar-title { padding: 0 1; text-style: bold; color: #a78bfa; }
+.sidebar-item { padding: 0 1; height: auto; }
+
+#chat-column { width: 1fr; height: 1fr; layout: vertical; }
+#chat-view { height: 1fr; width: 100%; padding: 0 1; scrollbar-gutter: stable; }
+#composer { height: auto; border-top: solid #352e42; }
+#composer-input { height: 4; margin: 1 1; border: round #4a4160; padding: 0 1; }
+#composer-hint { height: 1; padding: 0 2; color: #7d7890; }
+
+#splash-title { content-align: center middle; width: 100%; height: 60%; text-style: bold; color: #a78bfa; }
+#splash-hint { content-align: center middle; width: 100%; height: auto; color: #7d7890; }
+
+.modal { width: 68; max-width: 92%; height: auto; border: thick #a78bfa; background: #221d2f; padding: 1 2; }
+#confirm-title, #question-title { text-style: bold; color: #a78bfa; }
+#confirm-input { color: #9fd3a9; }
+#confirm-buttons { height: 3; align: center middle; }
+#confirm-buttons Button { margin: 0 1; }
+#question-input { margin: 1 0; }
+
+/* Responsive layout is handled in ChatScreen.on_resize (width thresholds) so
+   the behaviour is deterministic and testable without @media query support. */
+"""
+
+
+class KineticTuiApp(App[None]):
+    """The KINETIC interactive chat application."""
+
+    TITLE = SPLASH_NAME
+    SUB_TITLE = "AI coding agent"
+
+    def __init__(
+        self,
+        agent: Any = None,
+        *,
+        create_agent: AgentFactory | None = None,
+        session_id: str | None = None,
+        plan_mode: bool = False,
+    ) -> None:
+        super().__init__()
+        self.session_id = session_id or "default"
+        self.plan_mode = plan_mode
+        self.bridge = AgentBridge(self)
+
+        self._factory: AgentFactory
+        if create_agent is None:
+
+            def _fixed(
+                bridge: AgentBridge,
+                *,
+                session_id: str | None = None,
+                model: str | None = None,
+            ) -> Any:
+                return agent
+
+            self._factory = _fixed
+        else:
+            self._factory = create_agent
+
+        self.agent = self.build_agent()
+        self.bridge.attach(self.agent)
+        self.chat_screen = ChatScreen(self)
+
+    # --- agent construction -----------------------------------------------
+
+    def build_agent(
+        self, *, session_id: str | None = None, model: str | None = None
+    ) -> Any:
+        """Build (or rebuild) the live agent through the injected factory."""
+        return self._factory(self.bridge, session_id=session_id or self.session_id, model=model)
+
+    # --- screen navigation ------------------------------------------------
+
+    def on_mount(self) -> None:
+        self.push_screen(SplashScreen())
+
+    def switch_to_chat(self) -> None:
+        self.switch_screen(self.chat_screen)
+
+    # --- bridge callbacks (UI thread) -------------------------------------
+
+    def on_run_started(self) -> None:
+        self.chat_screen.ui_run_started()
+
+    def on_agent_idle(self, error: str | None = None) -> None:
+        self.chat_screen.ui_idle(error=error)
+
+    def on_classified(self, payload: dict[str, Any]) -> None:
+        self.chat_screen.ui_classified(payload)
+
+    def on_escalated(self, payload: dict[str, Any]) -> None:
+        self.chat_screen.ui_escalated(payload)
+
+    def on_usage(self, usage: dict[str, Any]) -> None:
+        self.chat_screen.ui_usage(usage)
+
+    def on_compacted(self, payload: dict[str, Any]) -> None:
+        self.chat_screen.ui_compacted(payload)
+
+    def on_cancelled(self, payload: dict[str, Any]) -> None:
+        self.chat_screen.ui_cancelled(payload)
+
+    # --- interaction modals ------------------------------------------------
+
+    def show_confirmation(self, request: Any) -> None:
+        """Push the Approve/Reject modal (UI thread, one per request)."""
+        self.push_screen(ConfirmScreen(request))
+
+    def show_question(self, request: Any) -> None:
+        """Push the ask-user modal (UI thread)."""
+        self.push_screen(QuestionScreen(request))
+
+    def ask_user(self, question: str) -> str:
+        """Blocking AskUserTool handler — runs on the Agent thread."""
+        request = AskRequest(question)
+        try:
+            self.call_from_thread(self.show_question, request)
+        except Exception:
+            return ""
+        return request.wait()

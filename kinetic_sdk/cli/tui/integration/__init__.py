@@ -1,0 +1,1 @@
+"""TUI integration layer: bridges the Agent loop and the Textual app."""

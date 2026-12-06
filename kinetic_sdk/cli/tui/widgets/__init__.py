@@ -1,0 +1,1 @@
+"""Small composable widgets for the Kinetic TUI (header, chat, composer...)."""
