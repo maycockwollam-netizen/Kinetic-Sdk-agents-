@@ -230,6 +230,104 @@ async def test_save_switches_runtime_and_preserves_session(tmp_path, monkeypatch
         assert app.session_id == "s1"
 
 
+def _setup_profile_store(tmp_path, monkeypatch, profiles):
+    """Point the CLI secret/config dirs at tmp and seed the profile store."""
+    monkeypatch.setattr(secrets, "CONFIG_DIR", tmp_path)
+    monkeypatch.setattr(secrets, "SECRETS_FILE", tmp_path / "secrets.json")
+    from kinetic_sdk.provider.profiles import ProfileStore
+
+    store = ProfileStore(str(tmp_path / "profiles.json"))
+    if profiles:
+        profiles[0].is_default = True
+        store.save(profiles)
+        secrets.save_secret("provider.%s.api_key" % profiles[0].name, "sk-stored-key")
+    return store
+
+
+def _mkprofile(name, provider="OpenAI", model="gpt-4o"):
+    from kinetic_sdk.provider.profiles import ProviderProfile
+
+    return ProviderProfile(name=name, provider=provider, model=model)
+
+
+@pytest.mark.asyncio
+async def test_connect_profiles_slash_lists_and_uses(tmp_path, monkeypatch):
+    _setup_profile_store(tmp_path, monkeypatch, [_mkprofile("default", model="gpt-4o")])
+    app = KineticTuiApp(_agent())
+    async with app.run_test(size=(100, 30)) as pilot:
+        await start_chat(pilot, app)
+        await run_slash(pilot, app, "/connect profiles")
+        joined = _texts(app)
+        assert "default" in joined and "OpenAI" in joined and "gpt-4o" in joined
+        await run_slash(pilot, app, "/connect use default")
+        after = _texts(app)
+        assert "activated profile" in after
+
+
+@pytest.mark.asyncio
+async def test_model_auto_routes_with_no_profiles(tmp_path, monkeypatch):
+    _setup_profile_store(tmp_path, monkeypatch, [])
+    app = KineticTuiApp(_agent())
+    async with app.run_test(size=(100, 30)) as pilot:
+        await start_chat(pilot, app)
+        await run_slash(pilot, app, "/model auto")
+        joined = _texts(app)
+        assert "could not choose" in joined
+
+
+@pytest.mark.asyncio
+async def test_model_auto_routes_when_profiles_exist(tmp_path, monkeypatch):
+    _setup_profile_store(tmp_path, monkeypatch, [_mkprofile("default", model="gpt-4o"), _mkprofile("deep", "DeepSeek", model="deepseek-chat")])
+    app = KineticTuiApp(_agent())
+    async with app.run_test(size=(100, 30)) as pilot:
+        await start_chat(pilot, app)
+        await run_slash(pilot, app, "/model auto")
+        joined = _texts(app)
+        assert "routed" in joined
+
+
+@pytest.mark.asyncio
+async def test_discover_button_populates_model_select(tmp_path, monkeypatch):
+    from kinetic_sdk.provider.catalog import DiscoveryResult
+
+    models = [
+        type("M", (), {"id": "gpt-4o", "display_name": "gpt-4o"})(),
+        type("M", (), {"id": "gpt-4o-mini", "display_name": None})(),
+    ]
+    for m in models:
+        m.source = "discovery"
+        m.context_window = None
+        m.tool_calling = None
+        m.input_price_per_mtok = None
+        m.output_price_per_mtok = None
+        m.vision = None
+        m.streaming = None
+        m.reasoning = None
+        m.updated_at = None
+
+    def _fake(spec, api_key, base_url, **kwargs):
+        return DiscoveryResult(models=models)
+
+    monkeypatch.setattr("kinetic_sdk.provider.catalog.discover_models", _fake)
+    app = KineticTuiApp(_agent())
+    async with app.run_test(size=(100, 30)) as pilot:
+        await start_chat(pilot, app)
+        await run_slash(pilot, app, "/connect")
+        screen = app.screen
+        screen.provider_name = "OpenAI"
+        screen.api_input.value = "sk-key"
+        screen._discover()
+        await asyncio.sleep(0.3)
+        await pilot.pause()
+        sel = screen.model_select
+        ids = [o[1] for o in sel._options]
+        assert "gpt-4o" in ids and "gpt-4o-mini" in ids
+        # picking a discovered model fills the model input
+        screen.model_select.value = "gpt-4o-mini"
+        screen.on_select_changed(type("E", (), {"select": sel, "value": "gpt-4o-mini"})())
+        assert screen.model_input.value == "gpt-4o-mini"
+
+
 @pytest.mark.asyncio
 async def test_connect_disconnect_keeps_secret(tmp_path, monkeypatch):
     _isolated(tmp_path, monkeypatch)

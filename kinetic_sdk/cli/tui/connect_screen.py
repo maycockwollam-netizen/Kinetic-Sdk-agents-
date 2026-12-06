@@ -123,6 +123,8 @@ class ConnectScreen(Screen[None]):
         self.toggle_button = Button("Show", id="connect-toggle", classes="small")
         self.base_url_input = Input(id="connect-base-url", placeholder="https://api.openai.com/v1")
         self.model_input = Input(id="connect-model", placeholder="gpt-4o-mini")
+        self.discover_button = Button("Discover Models", id="connect-discover")
+        self.model_select: Select = Select([], id="connect-model-select", allow_blank=True)
         self.status = StatusDot("○ Not tested", id="connect-status")
 
         conn = self.app_ref.connection
@@ -145,6 +147,8 @@ class ConnectScreen(Screen[None]):
             self.base_url_input,
             Static("MODEL", classes="field-label"),
             self.model_input,
+            Horizontal(self.discover_button, id="discover-row"),
+            self.model_select,
             Static("CONNECTION STATUS", classes="field-label"),
             self.status,
             Horizontal(
@@ -170,6 +174,9 @@ class ConnectScreen(Screen[None]):
         if event.select is self.provider_select:
             self.provider_name = str(event.value)
             self._sync_fields_from_provider(overwrite=True)
+            self.model_select.set_options([])
+        elif event.select is self.model_select:
+            self.model_input.value = str(event.value)
 
     def on_button_pressed(self, event: Any) -> None:
         button = event.button
@@ -181,6 +188,8 @@ class ConnectScreen(Screen[None]):
             self._cancel()
         elif button.id == "connect-toggle":
             self._toggle_key()
+        elif button.id == "connect-discover":
+            self._discover()
 
     # --- helpers ----------------------------------------------------------
 
@@ -240,6 +249,39 @@ class ConnectScreen(Screen[None]):
         marker = "●" if result.ok else "●"
         style = GREEN if result.ok else RED
         self._set_status(f"{marker} {result.status} — {result.message}", style=f"bold {style}")
+
+    def _discover(self) -> None:
+        """Discover models for the current provider/key via the SDK catalog."""
+        provider, api_key, base_url, _ = self._current()
+        from kinetic_sdk.provider.catalog import provider_spec
+
+        spec = provider_spec(provider.name)
+        if spec is None:
+            self._set_status("● unsupported provider", style=f"bold {RED}")
+            return
+        if not api_key:
+            self._set_status("● API key is required to discover models", style=f"bold {RED}")
+            return
+        self.discover_button.disabled = True
+        self._set_status("◉ Discovering models…", style=f"bold {YELLOW}")
+        threading.Thread(
+            target=self._run_discover, args=(spec, api_key, base_url), daemon=True
+        ).start()
+
+    def _run_discover(self, spec: Any, api_key: str, base_url: str) -> None:
+        from kinetic_sdk.provider.catalog import discover_models
+
+        result = discover_models(spec, api_key, base_url or spec.default_base_url)
+        self.app.call_from_thread(self._finish_discover, result)
+
+    def _finish_discover(self, result: Any) -> None:
+        self.discover_button.disabled = False
+        if result.error or not result.models:
+            self._set_status(f"● discovery failed — {result.error or 'no models'}", style=f"bold {RED}")
+            return
+        options = [(m.display_name or m.id, m.id) for m in result.models]
+        self.model_select.set_options(options)
+        self._set_status(f"● {len(result.models)} models discovered — pick one or type manually")
 
     def _save(self) -> None:
         provider, api_key, base_url, model = self._current()

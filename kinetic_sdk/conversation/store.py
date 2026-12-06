@@ -15,6 +15,7 @@ encryption at rest) the same way you treat a shell history file.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -68,9 +69,11 @@ class JsonFileConversationStore(ConversationStore):
         self.path = Path(path)
 
     def save(self, state: ConversationState) -> None:
+        state_dict = state_to_dict(state)
         payload = {
             "schema_version": SCHEMA_VERSION,
-            "state": state_to_dict(state),
+            "state": state_dict,
+            "checksum": _state_checksum(state_dict),
         }
         self.path.parent.mkdir(parents=True, exist_ok=True)
         fd, tmp_name = tempfile.mkstemp(
@@ -106,8 +109,19 @@ class JsonFileConversationStore(ConversationStore):
                 f"Cannot load conversation from {self.path}: schema version "
                 f"{version!r} is not supported (expected {SCHEMA_VERSION})"
             )
+        state_payload = payload["state"]
+        if not isinstance(state_payload, dict):
+            raise ConversationStoreError(
+                f"Cannot load conversation from {self.path}: state must be an object"
+            )
+        expected = payload.get("checksum")
+        if expected is not None and _state_checksum(state_payload) != expected:
+            raise ConversationStoreError(
+                f"Cannot load conversation from {self.path}: checksum mismatch "
+                f"(file may be corrupt or tampered with)"
+            )
         try:
-            return state_from_dict(payload["state"])
+            return state_from_dict(state_payload)
         except (TypeError, KeyError, ValueError) as exc:
             raise ConversationStoreError(
                 f"Cannot load conversation from {self.path}: {exc}"
@@ -118,6 +132,18 @@ class JsonFileConversationStore(ConversationStore):
             self.path.unlink()
         except FileNotFoundError:
             pass
+
+
+def _state_checksum(state_dict: dict[str, Any]) -> str:
+    """SHA-256 of the canonical JSON serialisation of a state dict.
+
+    Used to detect corruption/tampering on load. Only files *written* by this
+    store carry a checksum, so older files (no checksum field) still load.
+    """
+    canonical = json.dumps(
+        state_dict, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    ).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest()
 
 
 def state_to_dict(state: ConversationState) -> dict[str, Any]:

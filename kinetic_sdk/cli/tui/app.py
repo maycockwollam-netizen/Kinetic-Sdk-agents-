@@ -13,6 +13,7 @@ from textual.app import App
 
 from kinetic_sdk.cli.tui.integration.bridge import AgentBridge
 from kinetic_sdk.cli.tui.integration.permission import AskRequest
+from kinetic_sdk.cli.tui.palette import KineticCommands
 from kinetic_sdk.cli.tui.screens import (
     ChatScreen,
     ConfirmScreen,
@@ -88,6 +89,10 @@ class KineticTuiApp(App[None]):
     TITLE = SPLASH_NAME
     SUB_TITLE = "AI coding agent"
 
+    # Ctrl+P opens Textual's built-in palette populated by our provider
+    # (kinetic commands/models/sessions/tools — see tui/palette.py).
+    COMMANDS = {KineticCommands}
+
     def __init__(
         self,
         agent: Any = None,
@@ -96,13 +101,19 @@ class KineticTuiApp(App[None]):
         session_id: str | None = None,
         plan_mode: bool = False,
         connection: dict[str, Any] | None = None,
+        trace_path: str | None = None,
     ) -> None:
         super().__init__()
         self.session_id = session_id or "default"
         self.plan_mode = plan_mode
+        from kinetic_sdk.observability.execution_trace import TraceStore
+
+        self.trace_store = TraceStore(trace_path) if trace_path else TraceStore()
+        self._trace: Any | None = None
         #: Live provider connection (model / api_key / base_url). Read by the
         #: agent factory on every (re)build; updated by ``/connect``.
         self.connection: dict[str, Any] = dict(connection or {})
+        self._provider_manager: Any | None = None
         self.bridge = AgentBridge(self)
 
         self._factory: AgentFactory
@@ -130,7 +141,17 @@ class KineticTuiApp(App[None]):
         self, *, session_id: str | None = None, model: str | None = None
     ) -> Any:
         """Build (or rebuild) the live agent through the injected factory."""
-        return self._factory(self.bridge, session_id=session_id or self.session_id, model=model)
+        agent = self._factory(self.bridge, session_id=session_id or self.session_id, model=model)
+        self._attach_trace(agent)
+        return agent
+
+    def _attach_trace(self, agent: Any) -> None:
+        """Attach an execution-trace recorder to the agent's public bus."""
+        from kinetic_sdk.observability.execution_trace import ExecutionTrace
+
+        if self._trace is not None:
+            self._trace.detach()
+        self._trace = ExecutionTrace(agent.event_bus)
 
     def agent_config_provider(self) -> str:
         """The provider name recorded in config (``/connect`` prefill)."""
@@ -160,6 +181,66 @@ class KineticTuiApp(App[None]):
 
         self.push_screen(ConnectScreen(self))
 
+    def open_palette(self) -> None:
+        """Open the command palette (Ctrl+P / ``/palette``)."""
+        self.action_command_palette()
+
+    def provider_manager(self) -> Any:
+        """Build (and cache) the ProviderManager over the CLI profile store."""
+        if getattr(self, "_provider_manager", None) is not None:
+            return self._provider_manager
+        from kinetic_sdk.cli import secrets
+        from kinetic_sdk.provider import ProfileStore, ProviderManager
+
+        store = ProfileStore(secrets.CONFIG_DIR / "profiles.json")
+        registry = None
+        try:
+            from kinetic_sdk.secret import DictSecretProvider, SecretRegistry
+
+            keys = secrets.load_secrets()
+            registry = SecretRegistry([DictSecretProvider(keys)]) if keys else None
+        except Exception:  # noqa: BLE001 - secret layer is best-effort
+            registry = None
+        self._provider_manager = ProviderManager(store, secrets=registry)
+        return self._provider_manager
+
+    def activate_profile(self, name: str) -> bool:
+        """Activate a saved provider profile and rebuild the agent."""
+        manager = self.provider_manager()
+        try:
+            profile = manager.profiles.get(name)
+        except KeyError:
+            self.chat_screen.show_error(f"unknown profile {name!r}")
+            return False
+        key = manager.resolve_api_key(profile)
+        self.switch_connection(profile.model, profile.api_base or "", key)
+        self.chat_screen.show_system(f"activated profile {name!r} ({profile.provider} · {profile.model})")
+        return True
+
+    def route_task(self, task: str) -> Any:
+        """Pick a model via the router and switch to it (AUTO routing)."""
+        from kinetic_sdk.routing import ModelRouter, RoutingMode
+        from kinetic_sdk.routing.router import Candidate
+
+        manager = self.provider_manager()
+        profiles = manager.profiles.all()
+        if not profiles:
+            self.chat_screen.show_error("routing could not choose a model — configure a provider profile first")
+            return None
+        candidates = [Candidate(p) for p in profiles]
+        router = ModelRouter(candidates, mode=RoutingMode.AUTO)
+        decision = router.select(task)
+        if decision.needs_confirmation or decision.profile is None:
+            self.chat_screen.show_error("routing could not choose a model — pick one manually")
+            return None
+        profile = decision.profile
+        key = manager.resolve_api_key(profile)
+        self.switch_connection(profile.model, profile.api_base or "", key)
+        self.chat_screen.show_system(
+            f"routed ({decision.mode.value}) → {profile.provider} · {profile.model}"
+        )
+        return decision
+
     def disconnect_connection(self) -> None:
         """Drop the active API key (force mock); the saved secret is kept."""
         self.connection["api_key"] = ""
@@ -181,6 +262,8 @@ class KineticTuiApp(App[None]):
 
     def on_agent_idle(self, error: str | None = None) -> None:
         self.chat_screen.ui_idle(error=error)
+        if self._trace is not None and self._trace.record.started_at:
+            self.trace_store.add(self._trace.record)
 
     def on_classified(self, payload: dict[str, Any]) -> None:
         self.chat_screen.ui_classified(payload)
