@@ -5,6 +5,8 @@ from __future__ import annotations
 import litellm
 import pytest
 
+pytest.importorskip("textual")
+
 from kinetic_sdk.cli.tui import provider as prov
 
 
