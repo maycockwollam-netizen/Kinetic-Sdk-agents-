@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import builtins
+import os
 import subprocess
 from pathlib import Path
 
@@ -667,7 +668,9 @@ def test_handlers_record_console_network_and_downloads():
     assert network[0]["url"] == "http://x/"
     assert network[0]["method"] == "GET"
     assert network[0]["status"] == 200
-    assert tool.execute(action="get_downloads").output == [{"filename": "file.txt"}]
+    downloads = tool.execute(action="get_downloads").output
+    assert downloads[0]["filename"] == "file.txt"
+    assert downloads[0]["allowed"] is True
 
 
 def test_download_handler_tolerates_missing_filename():
@@ -681,7 +684,7 @@ def test_download_handler_tolerates_missing_filename():
     page = FakePage()
     tool._attach_handlers(page)
     page._handlers["download"](BrokenDl())
-    assert tool._downloads == [{"filename": ""}]
+    assert tool._downloads[0]["filename"] == ""
 
 
 def test_snapshot_tolerates_broken_page_accessors():
@@ -878,14 +881,24 @@ def test_snapshot_action_returns_structured_page():
 # --- group B: hover, select_option, wait, save downloads ---------------------
 
 class FakeDownload:
-    def __init__(self, filename="report.pdf"):
+    def __init__(self, filename="report.pdf", size=9):
         self.suggested_filename = filename
         self.saved_as = None
+        self._path = None
+        self._size = size
+        self.removed = False
 
     def save_as(self, path):
         self.saved_as = str(path)
         Path(path).parent.mkdir(parents=True, exist_ok=True)
         Path(path).write_bytes(b"pdf-data")
+
+    def path(self):
+        if self._path is None:
+            tmp = Path("/tmp/fake-dl-" + str(abs(hash(self))) + ".bin")
+            tmp.write_bytes(b"x" * self._size)
+            self._path = str(tmp)
+        return self._path
 
 
 def test_hover_select_and_wait():
@@ -1789,11 +1802,125 @@ def test_sandbox_preferred_falls_back_to_local():
     assert not result.is_error
     assert tool.launch_mode == "local"
 
+# --- Download security policy ------------------------------------------------
+
+from kinetic_sdk.browser.tool import DownloadPolicy
+
+
+def test_download_policy_classify():
+    allow = DownloadPolicy(allowed_extensions=(".pdf", ".txt"))
+    assert allow.classify("report.pdf") == (True, "")
+    assert allow.classify("note.txt") == (True, "")
+    assert allow.classify("notes.md") == (False, "extension .md not in allowed set")
+    assert allow.classify("installer.exe") == (False, "extension .exe not in allowed set")
+    deny = DownloadPolicy(deny_extensions=(".exe",))
+    assert deny.classify("installer.exe") == (False, "extension .exe is denied")
+    assert deny.classify("report.pdf") == (True, "")
+    assert allow.classify("../evil.pdf") == (False, "unsafe filename (traversal or path separator)")
+    assert allow.classify("/abs.pdf") == (False, "unsafe filename (traversal or path separator)")
+    assert DownloadPolicy().classify("whatever.zip") == (True, "")
+
+
+def test_download_policy_marks_allowed_and_denied():
+    tool = BrowserTool(download_policy=DownloadPolicy(allowed_extensions=(".pdf",)))
+    tool._record_download(FakeDownload("ok.pdf"))
+    tool._record_download(FakeDownload("bad.exe"))
+    assert tool._downloads[0]["allowed"] is True
+    assert tool._downloads[1]["allowed"] is False
+    assert "not in allowed set" in tool._downloads[1]["reason"]
+
+
+def test_save_download_blocked_by_policy(tmp_path):
+    from kinetic_sdk.workspace.manager import LocalWorkspace
+    tool = BrowserTool(
+        workspace=LocalWorkspace(str(tmp_path)),
+        download_policy=DownloadPolicy(allowed_extensions=(".txt",)),
+    )
+    tool._downloads = [{"filename": "bad.exe", "allowed": False, "reason": "extension .exe is denied"}]
+    tool._download_objects = [FakeDownload("bad.exe")]
+    result = tool.execute(action="save_download_to_workspace", name="bad.exe")
+    assert result.is_error
+    assert "blocked by policy" in result.error
+    assert not (tmp_path / "bad.exe").exists()  # never written to a file
+
+
+def test_save_download_size_limit(tmp_path):
+    from kinetic_sdk.workspace.manager import LocalWorkspace
+    tool = BrowserTool(
+        workspace=LocalWorkspace(str(tmp_path)),
+        download_policy=DownloadPolicy(max_size_bytes=5),
+    )
+    tool._downloads = [{"filename": "big.txt", "allowed": True, "reason": None}]
+    tool._download_objects = [FakeDownload("big.txt", size=100)]
+    result = tool.execute(action="save_download_to_workspace", name="big.txt")
+    assert result.is_error
+    assert "too large" in result.error
+    assert not (tmp_path / "big.txt").exists()
+
+
+def test_download_max_files_caps_retention():
+    tool = BrowserTool(download_policy=DownloadPolicy(max_files=2))
+    for i in range(4):
+        tool._record_download(FakeDownload(f"f{i}.txt"))
+    assert len(tool._download_objects) == 2  # oldest two dropped
+    assert tool._downloads[0]["filename"] == "f2.txt"
+
+
+def test_close_cleans_up_download_temp_files():
+    tool = BrowserTool()
+    dl = FakeDownload("t.txt", size=9)
+    tool._record_download(dl)
+    path = dl.path()
+    assert os.path.exists(path)
+    tool.close()
+    assert not os.path.exists(path)  # temp file removed, no host leak
+    assert tool._downloads == []
 
 def test_navigation_policy_blocks_bad_scheme_and_private_host():
     tool = _engine_tool([FakePage()])
-    assert "scheme" in tool.execute(action="navigate", url="file:///etc/passwd").error
     assert "scheme" in tool.execute(action="navigate", url="javascript:alert(1)").error
+    assert "scheme" in tool.execute(action="navigate", url="data:text/html,<b>x</b>").error
     assert "not reachable" in tool.execute(action="navigate", url="http://127.0.0.1/x").error
     assert "not reachable" in tool.execute(action="navigate", url="http://192.168.1.1/x").error
+    # local file fixtures + public https are fine
+    assert not tool.execute(action="navigate", url="file:///tmp/fixture.html").is_error
     assert not tool.execute(action="navigate", url="https://public.example.com/x").is_error
+# --- Post-merge: observability + popup isolation ------------------------------
+
+def test_execute_stamps_observability_metadata():
+    tool = _page_tool(FakePage(url="https://example.com"))
+    result = tool.execute(action="observe_page")
+    md = result.metadata
+    assert md["action_type"] == "observe_page"
+    assert md["action_id"]
+    assert md["tab_id"] == 0
+    assert md["started_at"]
+    assert isinstance(md["duration_ms"], float)
+    assert md["status"] == "ok"
+    assert md["error_category"] is None
+
+
+def test_execute_error_category_and_cleared_on_success():
+    tool = _engine_tool([FakePage()])
+    bad = tool.execute(action="navigate", url="http://127.0.0.1/x")
+    assert bad.is_error
+    assert bad.metadata["status"] == "error"
+    assert bad.metadata["error_category"] == "policy"
+
+
+def test_popup_becomes_isolated_tab():
+    opener = FakePage()
+    popup = FakePage(url="https://popup.example")
+    tool = _engine_tool([opener])
+    tool._attach_handlers(opener)
+    opener._handlers["popup"](popup)
+    # popup got its own tab, opener stays active and its state is untouched
+    assert len(tool._tabs) == 2
+    assert tool._tabs[1].page is popup
+    assert tool._active_index == 0
+    # annotating the popup does not leak into the opener tab
+    popup.eval_result = [{"index": 1, "tag": "button", "text": "P", "type": ""}]
+    tool._active_index = 1
+    tool.execute(action="annotate_som")
+    assert tool._active_tab().som_targets[1]["text"] == "P"
+    assert tool._tabs[0].som_targets == {}

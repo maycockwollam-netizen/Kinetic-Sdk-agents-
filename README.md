@@ -222,8 +222,21 @@ High-level loop `observe → understand/ground → act → verify → recover`:
   browser when the Docker CDP sandbox is unavailable), `local`.
 - SoM state is **per-tab** with a generation id; navigation invalidates it and
   `click_label` refuses stale/detached/hidden/disabled/ambiguous targets.
-- `navigate` is policy-checked: only `http(s)`, and private / loopback /
-  link-local / `*.local` hosts are refused.
+- `navigate` is policy-checked: `http`/`https`/`file` only; private / loopback /
+  link-local / `*.local` hosts are refused; `javascript:`/`data:` are blocked.
+
+### Downloads & observability
+
+- **Download policy** (`BrowserTool(download_policy=DownloadPolicy(...))`):
+  allow/deny by extension, max file size, and a retention cap. Downloads are
+  never written to the host on their own — only copied into the workspace via
+  `save_download_to_workspace` (which enforces `workspace.resolve`
+  containment + rejects blocked downloads); temp files are cleaned up on
+  `close()`. Downloaded files are never executed.
+- **Observability**: every result carries `action_id`/`action_type`/`tab_id`/
+  `started_at`/`duration_ms`/`status`/`error_category` metadata — no secrets,
+  cookies or auth data. Popups opened by a page become their own isolated
+  tab (own state).
 
 Interactive actions (`click`, `type`, `hover`, `select_option`) are
 **self-healing**: on a transient timeout/selector-not-found they re-wait with
