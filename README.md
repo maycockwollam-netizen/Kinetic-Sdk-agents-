@@ -225,6 +225,25 @@ High-level loop `observe → understand/ground → act → verify → recover`:
 - `navigate` is policy-checked: `http`/`https`/`file` only; private / loopback /
   link-local / `*.local` hosts are refused; `javascript:`/`data:` are blocked.
 
+### Network egress control
+
+- **`NetworkPolicy`** (default `security_mode="restricted"`, fail-closed) is
+  enforced at the **network boundary** via Playwright route interception —
+  every main-frame / subresource / XHR / popup / iframe / redirect request is
+  evaluated, not just the initial navigate URL.
+  - Allowed/blocked **domains**, allowed **schemes** (`http`/`https`).
+  - **Private / loopback / link-local / reserved / multicast / IPv6 / cloud
+    metadata** hosts are refused (`block_private`).
+  - Top-level `navigate` additionally **resolves DNS** to catch DNS-rebinding
+    (a hostname resolving to a private address is refused; fails closed when
+    resolution fails and `fail_closed` is set).
+  - `network_block(patterns)` adds `fnmatch` URL blocks on top of the policy.
+- **`file://` is allowlisted**: only reachable when the canonical realpath is
+  under a configured `allowed_file_roots` (traversal, encoded traversal and
+  symlink escapes are refused). No roots => all `file://` blocked.
+- Security events (`blocked request/navigation/download`) are recorded in
+  `tool._security_events` (never secrets/credentials).
+
 ### Downloads & observability
 
 - **Download policy** (`BrowserTool(download_policy=DownloadPolicy(...))`):

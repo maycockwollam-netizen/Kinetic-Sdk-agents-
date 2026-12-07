@@ -9,13 +9,15 @@ import ipaddress
 import json
 import os
 import re
+import socket
 import time
 import uuid
 import weakref
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
+from urllib.request import url2pathname
 
 from kinetic_sdk.conversation.state import ConversationState
 from kinetic_sdk.llm.client import LLMClient, Message
@@ -71,6 +73,53 @@ class DownloadPolicy:
         if ext in self.deny_extensions:
             return False, f"extension {ext} is denied"
         return True, ""
+
+
+@dataclass
+class NetworkPolicy:
+    """Unified network-egress policy for every request the browser makes.
+
+    Enforced at the network boundary via Playwright route interception (each
+    subresource, XHR/fetch, popup, iframe and redirect is evaluated) and at
+    top-level ``navigate``. Defaults are security-conscious for an
+    autonomous agent: only ``http``/``https`` (file handled separately via
+    ``allowed_file_roots``), and private/loopback/link-local/reserved hosts
+    and cloud-metadata endpoints are refused.
+    """
+
+    #: If set, only these exact (case-insensitive) registrable hostnames are
+    #: reachable; subdomain/exact matches only (no suffix fuzzing).
+    allowed_domains: tuple[str, ...] | None = None
+    #: Hosts that are always refused (exact + subdomain).
+    blocked_domains: tuple[str, ...] = ()
+    allow_schemes: tuple[str, ...] = ("http", "https")
+    #: Refuse loopback/private/link-local/reserved addresses.
+    block_private: bool = True
+    #: Refuse direct ``file://`` unless the path is under an allowed root.
+    allowed_file_roots: tuple[str, ...] = ()
+    #: Fail closed when we cannot decide (e.g. size unverifiable).
+    fail_closed: bool = True
+
+    def __post_init__(self) -> None:
+        self._root_paths = tuple(
+            os.path.realpath(os.path.expanduser(r)) for r in self.allowed_file_roots
+        )
+
+    def host_allowed(self, hostname: str) -> bool:
+        lowered = hostname.lower().rstrip(".")
+        if self.allowed_domains is not None:
+            ok = any(lowered == d or lowered.endswith("." + d) for d in self.allowed_domains)
+            if not ok:
+                return False
+        return not any(
+            lowered == d or lowered.endswith("." + d) for d in self.blocked_domains
+        )
+
+    def file_path_allowed(self, absolute_path: str) -> bool:
+        if not self._root_paths:
+            return False
+        real = os.path.realpath(absolute_path)
+        return any(real == root or real.startswith(root + os.sep) for root in self._root_paths)
 
 
 @dataclass
@@ -288,9 +337,14 @@ class BrowserTool(Tool):
         vision_llm: LLMClient | None = None,
         sandbox_mode: SandboxMode | str = SandboxMode.PREFERRED,
         download_policy: DownloadPolicy | None = None,
+        network_policy: NetworkPolicy | None = None,
+        security_mode: str = "restricted",
     ) -> None:
         self.workspace = workspace
         self.download_policy = download_policy or DownloadPolicy()
+        if network_policy is None:
+            network_policy = self._default_network_policy(security_mode)
+        self.network_policy = network_policy
         #: Fernet key for ``persist_session`` / ``load_session``. The caller
         #: sources it from a secret registry; the SDK never stores it to disk.
         self._encryption_key = encryption_key
@@ -323,6 +377,8 @@ class BrowserTool(Tool):
         self._download_objects: list[Any] = []
         #: URL patterns aborted by ``network_block`` (``fnmatch`` globs).
         self._block_patterns: list[str] = []
+        #: Structured security events (blocked requests/nav/downloads/...).
+        self._security_events: list[dict[str, Any]] = []
         # "local" | "docker-cdp" — recorded after the first launch.
         self.launch_mode = "local"
 
@@ -348,12 +404,7 @@ class BrowserTool(Tool):
                 pass
         # Best-effort cleanup of Playwright temp download files (never host writes).
         for download in self._download_objects:
-            try:
-                path = download.path()
-                if path and os.path.exists(path):
-                    os.remove(path)
-            except Exception:
-                pass
+            self._cleanup_download_object(download)
         self._downloads = []
         self._download_objects = []
         self._tabs = []
@@ -524,9 +575,11 @@ class BrowserTool(Tool):
         self._tabs.append(_Tab(page=popup))
 
     def _attach_routing(self, page: Any) -> None:
-        """Wire the ``network_block`` route handler onto *page* if blocking is on."""
-        if not self._block_patterns:
-            return
+        """Wire the egress-policy route handler onto *page*.
+
+        Always attached (not just when ``network_block`` is set) so the
+        unified :attr:`network_policy` guards every request the page makes.
+        """
         try:
             page.route(_ANY_URL, self._route_handler)
         except Exception:  # page API may be unavailable on odd backends
@@ -537,11 +590,33 @@ class BrowserTool(Tool):
             url = route.request.url
         except Exception:
             url = ""
-        blocked = any(fnmatch.fnmatch(url, pattern) for pattern in self._block_patterns)
-        if blocked:
+        reason = self._egress_reason(url)
+        if reason is None and self._block_patterns:
+            if any(fnmatch.fnmatch(url, pattern) for pattern in self._block_patterns):
+                reason = "blocked by network_block patterns"
+        if reason is not None:
+            self._security_event(
+                policy="network_policy", resource_type="request",
+                decision="block", reason=reason, url=url,
+            )
             route.abort()
         else:
             route.continue_()
+
+    def _security_event(
+        self, *, policy: str, resource_type: str, decision: str,
+        reason: str, url: str = "",
+    ) -> None:
+        """Record a structured security event (never secrets/paths of bodies)."""
+        self._security_events.append({
+            "event_id": str(uuid.uuid4()),
+            "policy_name": policy,
+            "resource_type": resource_type,
+            "decision": decision,
+            "reason": reason,
+            "url": url,
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+        })
 
     def _record_console(self, message: Any) -> None:
         self._console_logs.append({"type": message.type, "text": message.text})
@@ -664,6 +739,16 @@ class BrowserTool(Tool):
         except Exception:
             return None
 
+    @staticmethod
+    def _cleanup_download_object(download: Any) -> None:
+        """Best-effort unlink of a download's managed temp file (host-safe)."""
+        try:
+            path = download.path()
+            if path and os.path.exists(path):
+                os.remove(path)
+        except Exception:
+            pass
+
     def _record_download(self, download: Any) -> None:
         try:
             filename = download.suggested_filename
@@ -671,7 +756,8 @@ class BrowserTool(Tool):
             filename = ""
         allowed, reason = self.download_policy.classify(filename)
         if len(self._download_objects) >= self.download_policy.max_files:
-            # cap temp-file retention: drop the oldest to bound memory/disk
+            # cap retention and free the evicted temp file (never a leak)
+            self._cleanup_download_object(self._download_objects[0])
             self._downloads.pop(0)
             self._download_objects.pop(0)
         self._downloads.append(
@@ -763,6 +849,11 @@ class BrowserTool(Tool):
             url = self._required_string(params, "url")
             nav_error = self._validate_navigation(url)
             if nav_error:
+                self._security_event(
+                    policy="network_policy", resource_type="navigation",
+                    decision="block", reason=nav_error.split("navigation blocked: ", 1)[-1],
+                    url=url,
+                )
                 return ToolResult(error=nav_error)
             page.goto(url)
             tab = self._active_tab()
@@ -940,26 +1031,52 @@ class BrowserTool(Tool):
             )
         meta = self._downloads[matched]
         if meta.get("allowed") is False:
+            self._security_event(
+                policy="download_policy", resource_type="download",
+                decision="block", reason=meta.get("reason") or "not allowed",
+                url=name,
+            )
             return ToolResult(
                 error=f"download blocked by policy: {meta.get('reason') or 'not allowed'}"
             )
         if self.workspace is None:
             return ToolResult(error="no workspace configured; cannot save downloads")
-        size = self._download_size(self._download_objects[matched])
-        if size is not None and self.download_policy.max_size_bytes is not None \
-                and size > self.download_policy.max_size_bytes:
-            return ToolResult(
-                error=f"download too large: {size} bytes exceeds "
-                      f"{self.download_policy.max_size_bytes} byte limit"
-            )
+        # Fail-closed size check: when a limit is configured, an unverifiable
+        # size is refused — we never trust the server's metadata.
+        max_size = self.download_policy.max_size_bytes
+        if max_size is not None:
+            size = self._download_size(self._download_objects[matched])
+            if size is None:
+                return ToolResult(
+                    error="cannot verify download size; refusing to save (size limit configured)"
+                )
+            if size > max_size:
+                return ToolResult(
+                    error=f"download too large: {size} bytes exceeds {max_size} byte limit"
+                )
         try:
             host_path = self.workspace.resolve(name)
         except (WorkspaceError, ValueError) as exc:
             return ToolResult(error=f"cannot save download into workspace: {exc}")
         os.makedirs(os.path.dirname(host_path), exist_ok=True)
+        # Atomic save: write to a sibling temp file, verify size, then rename.
+        # A partially-downloaded file never appears under the final name.
+        tmp_path = f"{host_path}.tmp-{uuid.uuid4().hex}"
         try:
-            self._download_objects[matched].save_as(host_path)
+            self._download_objects[matched].save_as(tmp_path)
+            if max_size is not None:
+                written = os.path.getsize(tmp_path)
+                if written > max_size:
+                    raise ValueError(
+                        f"download exceeded {max_size} byte limit while writing"
+                    )
+            os.replace(tmp_path, host_path)
         except Exception as exc:
+            try:
+                if os.path.exists(tmp_path):
+                    os.remove(tmp_path)
+            except Exception:
+                pass
             return ToolResult(error=f"failed to save download: {exc}")
         return ToolResult(output=f"saved download to {name}")
 
@@ -1178,10 +1295,10 @@ class BrowserTool(Tool):
 
     @staticmethod
     def _is_private_host(host: str) -> bool:
-        """True for localhost, private/loopback/link-local/reserved IPs, and
-        ``*.local`` hosts — the SSRF-style profile navigation is blocked for."""
-        lowered = host.lower()
-        if lowered in ("localhost", "metadata.google.internal"):
+        """True for localhost, private/loopback/link-local/reserved/multicast/
+        unspecified IPs and ``*.local``/cloud-metadata hosts."""
+        lowered = host.lower().rstrip(".")
+        if lowered == "localhost" or lowered.startswith("metadata.google."):
             return True
         if lowered.endswith(".local"):
             return True
@@ -1189,26 +1306,98 @@ class BrowserTool(Tool):
             addr = ipaddress.ip_address(lowered)
         except ValueError:
             return False  # a real hostname; resolved by the network, not us
-        return addr.is_private or addr.is_loopback or addr.is_link_local or addr.is_reserved
+        return (
+            addr.is_private or addr.is_loopback or addr.is_link_local
+            or addr.is_reserved or addr.is_multicast or addr.is_unspecified
+        )
 
     @staticmethod
-    def _validate_navigation(url: str) -> str | None:
-        """Return an error message when *url* must not be navigated to, else None.
+    def _is_literal_ip(host: str) -> bool:
+        try:
+            ipaddress.ip_address(host)
+            return True
+        except ValueError:
+            return False
 
-        Allows ``http``/``https`` (private/link-local hosts still blocked) and
-        ``file`` (an operator-chosen local file, e.g. a test fixture); blocks
-        code-executing schemes like ``javascript:``/``data:``.
+    @staticmethod
+    def _resolves_private(host: str) -> bool | None:
+        """Best-effort DNS check for DNS-rebinding: True if *any* resolved IP
+        is private/link-local, False if all are public, None if it cannot
+        resolve (the caller decides whether to fail closed)."""
+        try:
+            infos = socket.getaddrinfo(host, None)
+        except OSError:
+            return None
+        saw_public = False
+        for _, _, _, _, sockaddr in infos:
+            try:
+                addr = ipaddress.ip_address(sockaddr[0])
+            except ValueError:
+                continue
+            if addr.is_private or addr.is_loopback or addr.is_link_local or addr.is_reserved:
+                return True
+            saw_public = True
+        return False if saw_public else None
+
+    @staticmethod
+    def _default_network_policy(security_mode: str) -> "NetworkPolicy":
+        mode = (security_mode or "restricted").lower()
+        if mode == "permissive":
+            # dev-only: keep scheme + workspace boundaries, relax private-block
+            return NetworkPolicy(block_private=False, fail_closed=False)
+        if mode == "strict":
+            return NetworkPolicy(block_private=True, fail_closed=True)
+        return NetworkPolicy(block_private=True, fail_closed=True)
+
+    def _egress_reason(self, url: str) -> str | None:
+        """Reason to abort a request, or ``None`` to allow it.
+
+        Applies the unified :attr:`network_policy` to *any* request the
+        browser makes (main-frame, subresource, XHR/fetch, popup, iframe,
+        redirect). Per-request DNS resolution is intentionally skipped here
+        (slow + rebinding needs the endpoint, not the URL); main-frame
+        ``navigate`` additionally calls :meth:`_resolves_private`.
         """
         parsed = urlparse(url)
-        if parsed.scheme not in ("http", "https", "file"):
-            return f"navigation blocked: scheme {parsed.scheme!r} is not allowed (http/https/file only)"
+        policy = self.network_policy
+        if parsed.scheme not in policy.allow_schemes and parsed.scheme != "file":
+            return f"scheme {parsed.scheme!r} not allowed"
         if parsed.scheme == "file":
+            if not policy.file_path_allowed(url2pathname(unquote(parsed.path))):
+                return "file URL outside allowed roots"
             return None
+        if parsed.scheme in ("ws", "wss"):
+            return f"scheme {parsed.scheme!r} not allowed"  # WebSocket gated for now
         host = parsed.hostname
         if host is None:
-            return "navigation blocked: URL has no host"
-        if BrowserTool._is_private_host(host):
-            return f"navigation blocked: host {host!r} is not reachable from this agent"
+            return "URL has no host"
+        if not policy.host_allowed(host):
+            return f"host {host!r} not allowed by policy"
+        if policy.block_private and self._is_private_host(host):
+            return f"host {host!r} is private/loopback/link-local"
+        return None
+
+    def _validate_navigation(self, url: str) -> str | None:
+        """Return an error message when *url* must not be navigated to, else None.
+
+        Like :meth:`_egress_reason` plus a DNS-rebinding check (resolve the
+        hostname and refuse if it resolves to a private address, failing
+        closed when ``network_policy.fail_closed`` and resolution fails).
+        """
+        policy = self.network_policy
+        reason = self._egress_reason(url)
+        if reason is not None:
+            return f"navigation blocked: {reason}"
+        parsed = urlparse(url)
+        if parsed.scheme == "file":
+            return None
+        host = parsed.hostname or ""
+        if policy.block_private and host and not self._is_literal_ip(host):
+            resolved = self._resolves_private(host)
+            if resolved is True:
+                return f"navigation blocked: host {host!r} resolves to a private address"
+            if resolved is None and policy.fail_closed:
+                return f"navigation blocked: could not resolve host {host!r}"
         return None
 
     def _invalidate_som(self, tab: _Tab) -> None:

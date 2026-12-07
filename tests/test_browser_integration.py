@@ -15,6 +15,7 @@ from __future__ import annotations
 import pytest
 
 from kinetic_sdk.browser import BrowserTool
+from kinetic_sdk.browser.tool import NetworkPolicy
 
 
 def _launchable() -> bool:
@@ -48,7 +49,7 @@ def _mk_page(tmp_path, name, body):
 
 def test_real_launch_navigate_and_title(tmp_path):
     url = _mk_page(tmp_path, "launch", "<h1>hi real chromium</h1>")
-    with BrowserTool() as tool:
+    with BrowserTool(network_policy=NetworkPolicy(allowed_file_roots=(str(tmp_path),))) as tool:
         assert not tool.execute(action="navigate", url=url).is_error
         obs = tool.execute(action="observe_page").output
         assert obs["title"] == "launch"
@@ -58,7 +59,7 @@ def test_real_launch_navigate_and_title(tmp_path):
 def test_real_multitab(tmp_path):
     a = _mk_page(tmp_path, "tabA", "<p>A</p>")
     b = _mk_page(tmp_path, "tabB", "<p>B</p>")
-    with BrowserTool() as tool:
+    with BrowserTool(network_policy=NetworkPolicy(allowed_file_roots=(str(tmp_path),))) as tool:
         assert not tool.execute(action="navigate", url=a).is_error
         tool.execute(action="new_tab")
         assert not tool.execute(action="navigate", url=b).is_error
@@ -75,7 +76,7 @@ def test_real_multitab(tmp_path):
 
 def test_real_screenshot(tmp_path):
     url = _mk_page(tmp_path, "shot", "<button>Go</button>")
-    with BrowserTool() as tool:
+    with BrowserTool(network_policy=NetworkPolicy(allowed_file_roots=(str(tmp_path),))) as tool:
         tool.execute(action="navigate", url=url)
         shot = tool.execute(action="screenshot")
         assert not shot.is_error
@@ -84,7 +85,7 @@ def test_real_screenshot(tmp_path):
 
 def test_real_som_annotate_and_click(tmp_path):
     url = _mk_page(tmp_path, "som", '<a href="#x" id="go">Go</a>')
-    with BrowserTool() as tool:
+    with BrowserTool(network_policy=NetworkPolicy(allowed_file_roots=(str(tmp_path),))) as tool:
         tool.execute(action="navigate", url=url)
         ann = tool.execute(action="annotate_som")
         assert not ann.is_error
@@ -98,7 +99,7 @@ def test_real_som_annotate_and_click(tmp_path):
 def test_real_navigation_invalidates_som(tmp_path):
     first = _mk_page(tmp_path, "one", '<a id="x">Go</a>')
     second = _mk_page(tmp_path, "two", "<p>changed</p>")
-    with BrowserTool() as tool:
+    with BrowserTool(network_policy=NetworkPolicy(allowed_file_roots=(str(tmp_path),))) as tool:
         tool.execute(action="navigate", url=first)
         tool.execute(action="annotate_som")
         assert tool._active_tab().som_generation is not None
