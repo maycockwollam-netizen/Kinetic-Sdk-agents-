@@ -737,6 +737,13 @@ class AgentServer:
                 except ValueError:
                     return None
                 if length > MAX_BODY_BYTES:
+                    # Drain the request body before replying. urllib-style
+                    # clients write the whole entity before reading the
+                    # response, so closing early races their write and can
+                    # surface as a broken-pipe error instead of the 413.
+                    # Reading the body also matches the normal path below,
+                    # which already blocks on ``rfile.read(length)``.
+                    self.rfile.read(length)
                     self._send_json(413, {"error": "request body too large"})
                     return None
                 raw = self.rfile.read(length) if length else b"{}"
