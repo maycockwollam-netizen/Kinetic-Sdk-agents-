@@ -150,10 +150,13 @@ pip install -e ".[browser]"
 python -m playwright install chromium
 ```
 
-Actions: `navigate`, `click`, `type`, `scroll`, `press`, `back`, `forward`,
-`reload`, `get_text`, `screenshot`, `snapshot`, `wait_for_selector`,
+Actions: `navigate`, `click`, `type`, `scroll`, `press`, `hover`,
+`select_option`, `back`, `forward`, `reload`, `get_text`, `wait`,
+`wait_for_navigation`, `screenshot`, `snapshot`, `wait_for_selector`,
 `get_console_logs`, `get_network_requests`, plus multi-tab management
-(`new_tab`, `switch_tab`, `close_tab`, `list_tabs`) and `get_downloads`.
+(`new_tab`, `switch_tab`, `close_tab`, `list_tabs`),
+`get_downloads` and `save_download_to_workspace` (streams a recorded
+download into the workspace through its `resolve()` boundary).
 
 Sandboxing: pass a `DockerWorkspace` (in `exec` mode) to the constructor and
 the tool attempts to launch the browser *inside that container* and connect

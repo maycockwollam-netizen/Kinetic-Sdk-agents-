@@ -10,6 +10,7 @@ import pytest
 from kinetic_sdk.browser import BrowserTool
 from kinetic_sdk.workspace.base import CommandResult, WorkspaceBase
 from kinetic_sdk.workspace.docker_workspace import DockerWorkspace
+from kinetic_sdk.workspace.manager import LocalWorkspace
 
 # --- fake Playwright objects (no real Chromium needed) ----------------------
 
@@ -83,6 +84,18 @@ class FakePage:
 
     def evaluate(self, script):
         self.evaluated.append(script)
+
+    def hover(self, selector):
+        self.hovered = getattr(self, "hovered", []) + [selector]
+
+    def select_option(self, selector, value):
+        self.selected = getattr(self, "selected", []) + [(selector, value)]
+
+    def wait_for_timeout(self, ms):
+        self.wait_timeouts = getattr(self, "wait_timeouts", []) + [ms]
+
+    def wait_for_load_state(self, state, timeout=None):
+        self.load_states = getattr(self, "load_states", []) + [(state, timeout)]
 
 
 class FakeBrowser:
@@ -762,3 +775,97 @@ def test_snapshot_action_returns_structured_page():
     assert snap["truncated"] is False
     tiny = tool.execute(action="snapshot", max_chars=5).output
     assert tiny["truncated"] is True
+# --- group B: hover, select_option, wait, save downloads ---------------------
+
+class FakeDownload:
+    def __init__(self, filename="report.pdf"):
+        self.suggested_filename = filename
+        self.saved_as = None
+
+    def save_as(self, path):
+        self.saved_as = str(path)
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        Path(path).write_bytes(b"pdf-data")
+
+
+def test_hover_select_and_wait():
+    page = FakePage()
+    tool = _page_tool(page)
+
+    assert tool.execute(action="hover", selector="#menu").output == "hovered"
+    assert page.hovered == ["#menu"]
+    assert tool.execute(action="select_option", selector="#dd", value="b").output == "option selected"
+    assert page.selected == [("#dd", "b")]
+    assert tool.execute(action="wait", ms=120).output == "waited 120ms"
+    assert page.wait_timeouts == [120]
+    assert tool.execute(action="wait_for_navigation").output == "page load completed"
+    assert page.load_states == [("load", None)]
+
+
+def test_wait_rejects_bad_ms():
+    tool = _page_tool(FakePage())
+    for bad in (0, -5, "10", True):
+        result = tool.execute(action="wait", ms=bad)
+        assert result.is_error
+        assert "ms must be a positive integer" in result.error
+
+
+def test_save_download_to_workspace_local(tmp_path: Path):
+    download = FakeDownload("report.pdf")
+    tool = BrowserTool(workspace=LocalWorkspace(str(tmp_path)))
+    tool._downloads = [{"filename": "report.pdf"}]
+    tool._download_objects = [download]
+    result = tool.execute(action="save_download_to_workspace", name="report.pdf")
+    assert not result.is_error
+    assert result.output == "saved download to report.pdf"
+    assert download.saved_as == str(tmp_path / "report.pdf")
+    assert (tmp_path / "report.pdf").read_bytes() == b"pdf-data"
+
+
+def test_save_download_unknown_name_and_missing_workspace():
+    tool = BrowserTool()
+    tool._downloads = [{"filename": "report.pdf"}]
+    tool._download_objects = [FakeDownload("report.pdf")]
+    missing = tool.execute(action="save_download_to_workspace", name="nope.txt")
+    assert missing.is_error
+    assert "no download named" in missing.error
+
+    tool2 = BrowserTool()
+    tool2._downloads = [{"filename": "report.pdf"}]
+    tool2._download_objects = [FakeDownload("report.pdf")]
+    no_ws = tool2.execute(action="save_download_to_workspace", name="report.pdf")
+    assert no_ws.is_error
+    assert "no workspace configured" in no_ws.error
+
+
+def test_save_download_fails_closed_on_non_local_workspace():
+    tool = BrowserTool(workspace=DummyWorkspace())  # resolve() intentionally denies
+    tool._downloads = [{"filename": "report.pdf"}]
+    tool._download_objects = [FakeDownload("report.pdf")]
+    result = tool.execute(action="save_download_to_workspace", name="report.pdf")
+    assert result.is_error
+    assert "cannot save download into workspace" in result.error
+
+
+def test_save_download_traversal_rejected(tmp_path: Path):
+    # a malicious server can serve a download whose suggested filename
+    # contains traversal; resolve() must refuse it before save_as runs
+    tool = BrowserTool(workspace=LocalWorkspace(str(tmp_path)))
+    tool._downloads = [{"filename": "../evil.pdf"}]
+    tool._download_objects = [FakeDownload("../evil.pdf")]
+    result = tool.execute(action="save_download_to_workspace", name="../evil.pdf")
+    assert result.is_error
+    assert "cannot save download into workspace" in result.error
+
+
+def test_save_download_reports_save_as_failure(tmp_path: Path):
+    class BrokenDownload(FakeDownload):
+        def save_as(self, path):
+            raise OSError("disk full")
+
+    tool = BrowserTool(workspace=LocalWorkspace(str(tmp_path)))
+    tool._downloads = [{"filename": "report.pdf"}]
+    tool._download_objects = [BrokenDownload("report.pdf")]
+    result = tool.execute(action="save_download_to_workspace", name="report.pdf")
+    assert result.is_error
+    assert "failed to save download" in result.error

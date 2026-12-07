@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import base64
+import os
 import time
 import weakref
 from typing import Any
 
 from kinetic_sdk.tool.base import Tool, ToolResult
-from kinetic_sdk.workspace.base import WorkspaceBase
+from kinetic_sdk.workspace.base import WorkspaceBase, WorkspaceError
 
 # CDP port used when launching the browser inside a ``DockerWorkspace``.
 _CDP_PORT = 9222
@@ -48,12 +49,16 @@ class BrowserTool(Tool):
                 "get_console_logs", "get_network_requests", "wait_for_selector",
                 "new_tab", "close_tab", "switch_tab", "list_tabs",
                 "get_downloads", "scroll", "back", "forward", "reload",
-                "get_text", "press",
+                "get_text", "press", "hover", "select_option", "wait",
+                "wait_for_navigation", "save_download_to_workspace",
             ]},
             "url": {"type": "string"},
             "selector": {"type": "string"},
             "text": {"type": "string"},
+            "value": {"type": "string", "description": "Option value to select for select_option."},
             "key": {"type": "string", "description": "Keyboard key to press, e.g. Enter, Tab, Escape."},
+            "name": {"type": "string", "description": "Download filename (as listed by get_downloads) to save into the workspace."},
+            "ms": {"type": "integer", "minimum": 1, "description": "Milliseconds to wait for the wait action."},
             "direction": {"type": "string", "enum": ["up", "down", "top", "bottom"],
                           "description": "Scroll direction; up/down use the pixels step, top/bottom jump to the page edges."},
             "pixels": {"type": "integer", "minimum": 1,
@@ -78,6 +83,9 @@ class BrowserTool(Tool):
         # ``id()`` can never be attributed to a different request.
         self._request_started: "weakref.WeakKeyDictionary[Any, float]" = weakref.WeakKeyDictionary()
         self._downloads: list[dict[str, str]] = []
+        #: Parallel to ``_downloads``: the Playwright download objects, held so
+        #: ``save_download_to_workspace`` can stream them into the workspace.
+        self._download_objects: list[Any] = []
         # "local" | "docker-cdp" — recorded after the first launch.
         self.launch_mode = "local"
 
@@ -254,6 +262,7 @@ class BrowserTool(Tool):
         except Exception:
             filename = ""
         self._downloads.append({"filename": filename})
+        self._download_objects.append(download)
 
     # -- action dispatch -----------------------------------------------------
 
@@ -285,6 +294,8 @@ class BrowserTool(Tool):
             return False
 
     def _execute_once(self, action: str, params: dict[str, Any]) -> ToolResult:
+        if action == "save_download_to_workspace":
+            return self._save_download(params)
         if action in ("new_tab", "close_tab", "switch_tab", "list_tabs", "get_downloads"):
             return self._tab_action(action, params)
         page = self._ensure_active_page()
@@ -339,7 +350,56 @@ class BrowserTool(Tool):
             key = self._required_string(params, "key")
             page.keyboard.press(key)
             return ToolResult(output=f"pressed {key}")
+        if action == "hover":
+            page.hover(self._required_string(params, "selector"))
+            return ToolResult(output="hovered")
+        if action == "select_option":
+            page.select_option(
+                self._required_string(params, "selector"),
+                self._required_string(params, "value"),
+            )
+            return ToolResult(output="option selected")
+        if action == "wait":
+            ms = params.get("ms")
+            if not isinstance(ms, int) or isinstance(ms, bool) or ms <= 0:
+                raise ValueError("ms must be a positive integer")
+            page.wait_for_timeout(ms)
+            return ToolResult(output=f"waited {ms}ms")
+        if action == "wait_for_navigation":
+            page.wait_for_load_state("load", timeout=self._timeout(params))
+            return ToolResult(output="page load completed")
         return ToolResult(error=f"unsupported browser action: {action!r}")
+
+    def _save_download(self, params: dict[str, Any]) -> ToolResult:
+        """Stream a recorded download into the workspace under its filename.
+
+        Path containment is enforced by :meth:`WorkspaceBase.resolve` — the
+        same boundary FileTool relies on. Backends without local path
+        resolution (Docker/remote workspaces) fail closed with a clear error
+        instead of touching the host filesystem.
+        """
+        name = self._required_string(params, "name")
+        matched = next(
+            (i for i, meta in enumerate(self._downloads)
+             if meta.get("filename") == name),
+            None,
+        )
+        if matched is None:
+            return ToolResult(
+                error=f"no download named {name!r}; list downloads first with get_downloads"
+            )
+        if self.workspace is None:
+            return ToolResult(error="no workspace configured; cannot save downloads")
+        try:
+            host_path = self.workspace.resolve(name)
+        except (WorkspaceError, ValueError) as exc:
+            return ToolResult(error=f"cannot save download into workspace: {exc}")
+        os.makedirs(os.path.dirname(host_path), exist_ok=True)
+        try:
+            self._download_objects[matched].save_as(host_path)
+        except Exception as exc:
+            return ToolResult(error=f"failed to save download: {exc}")
+        return ToolResult(output=f"saved download to {name}")
 
     def _scroll(self, page: Any, params: dict[str, Any]) -> ToolResult:
         direction = params.get("direction", "down")
