@@ -238,11 +238,28 @@ High-level loop `observe → understand/ground → act → verify → recover`:
     (a hostname resolving to a private address is refused; fails closed when
     resolution fails and `fail_closed` is set).
   - `network_block(patterns)` adds `fnmatch` URL blocks on top of the policy.
+  - Routing/policy errors **fail closed**: an exception while evaluating a
+    request aborts it rather than silently continuing.
 - **`file://` is allowlisted**: only reachable when the canonical realpath is
   under a configured `allowed_file_roots` (traversal, encoded traversal and
   symlink escapes are refused). No roots => all `file://` blocked.
-- Security events (`blocked request/navigation/download`) are recorded in
-  `tool._security_events` (never secrets/credentials).
+- **Traceability**: blocked request/navigation/download events are recorded in
+  `tool._security_events` (with `event_id`/`tab_id`/`resource_type`/
+  `decision`/`reason`/`url`/`timestamp`, **capped at 2000** so the log never
+  grows unbounded); ALLOWED requests are summarised in the bounded aggregate
+  `tool._request_telemetry` map (per resource type) — never per-request
+  records, never secrets/credentials.
+
+### WebSocket status
+`ws://`/`wss://` remain **blocked by policy** (enforced in `_egress_reason`).
+Playwright's route API does not give trustworthy pre-connect control over
+WebSocket handshakes/destinations, so they are kept fail-closed rather than
+opened without the same DNS/IP guarantees as HTTP.
+
+### Performance
+The route handler is O(1) per request (scheme/domain/IP-string checks, no DNS
+in the hot path) and allowed requests only bump a counter, so interception
+keeps a low constant overhead per request.
 
 ### Downloads & observability
 

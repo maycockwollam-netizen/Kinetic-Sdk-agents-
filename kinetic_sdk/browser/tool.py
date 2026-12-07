@@ -198,6 +198,9 @@ _SOM_MAX_TARGETS = 300
 #: Default JPEG quality for vision screenshots (PNG is large; JPEG cuts tokens).
 _DEFAULT_JPEG_QUALITY = 70
 
+#: Cap on retained security events (drop-oldest) so the log never grows unbounded.
+_MAX_SECURITY_EVENTS = 2000
+
 #: Self-signed script used by ``annotate_som``: numbers interactive elements
 #: with an overlay label and tags each element with ``data-md-click-index`` so
 #: ``click_label`` can hit it exactly. Written by the SDK (not user JS).
@@ -379,6 +382,8 @@ class BrowserTool(Tool):
         self._block_patterns: list[str] = []
         #: Structured security events (blocked requests/nav/downloads/...).
         self._security_events: list[dict[str, Any]] = []
+        #: Bounded aggregate telemetry for ALLOWED requests by resource_type.
+        self._request_telemetry: dict[str, int] = {}
         # "local" | "docker-cdp" — recorded after the first launch.
         self.launch_mode = "local"
 
@@ -586,29 +591,43 @@ class BrowserTool(Tool):
             pass
 
     def _route_handler(self, route: Any) -> None:
+        reason: str | None = None
+        resource_type = "request"
         try:
-            url = route.request.url
+            req = route.request
+            resource_type = getattr(req, "resource_type", None) or "request"
+            url = req.url
+            reason = self._egress_reason(url)
+            if reason is None and self._block_patterns:
+                if any(fnmatch.fnmatch(url, pattern) for pattern in self._block_patterns):
+                    reason = "blocked by network_block patterns"
         except Exception:
+            # Fail closed: an unexpected error in routing/policy evaluation is
+            # treated as a block rather than silently continuing the request.
+            reason = reason or "policy evaluation error"
             url = ""
-        reason = self._egress_reason(url)
-        if reason is None and self._block_patterns:
-            if any(fnmatch.fnmatch(url, pattern) for pattern in self._block_patterns):
-                reason = "blocked by network_block patterns"
         if reason is not None:
             self._security_event(
-                policy="network_policy", resource_type="request",
+                policy="network_policy", resource_type=resource_type,
                 decision="block", reason=reason, url=url,
+                tab_id=self._active_index if self._tabs else None,
             )
             route.abort()
-        else:
-            route.continue_()
+            return
+        # Allowed request -> lightweight aggregate telemetry (no per-request
+        # record, so the log cannot grow unbounded).
+        self._request_telemetry[resource_type] = (
+            self._request_telemetry.get(resource_type, 0) + 1
+        )
+        route.continue_()
 
     def _security_event(
         self, *, policy: str, resource_type: str, decision: str,
-        reason: str, url: str = "",
+        reason: str, url: str = "", tab_id: int | None = None,
     ) -> None:
-        """Record a structured security event (never secrets/paths of bodies)."""
-        self._security_events.append({
+        """Record a structured security event (never secrets/paths of bodies),
+        dropping the oldest beyond :data:`_MAX_SECURITY_EVENTS`."""
+        event: dict[str, Any] = {
             "event_id": str(uuid.uuid4()),
             "policy_name": policy,
             "resource_type": resource_type,
@@ -616,7 +635,12 @@ class BrowserTool(Tool):
             "reason": reason,
             "url": url,
             "timestamp": datetime.now(timezone.utc).isoformat(),
-        })
+        }
+        if tab_id is not None:
+            event["tab_id"] = tab_id
+        self._security_events.append(event)
+        if len(self._security_events) > _MAX_SECURITY_EVENTS:
+            self._security_events = self._security_events[-_MAX_SECURITY_EVENTS:]
 
     def _record_console(self, message: Any) -> None:
         self._console_logs.append({"type": message.type, "text": message.text})

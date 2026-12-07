@@ -96,6 +96,67 @@ def test_real_som_annotate_and_click(tmp_path):
         assert "clicked label" in res.output
 
 
+def test_real_network_boundary_blocks_subresource(tmp_path):
+    """Real Chromium + real http.server: the egress route handler intercepts a
+    page subresource to a blocked domain and lets the allowed one through.
+
+    Uses a controlled localhost fixture; the test policy keeps private-network
+    access only for this fixture while enforcing blocked_domains/schemes."""
+    import http.server
+    import socketserver
+    import threading
+    import time
+
+    html = (
+        "<html><head><title>net</title></head><body>"
+        '<img src="http://blocked.invalid/track.gif">'
+        '<img src="/ok.png">'
+        "</body></html>"
+    )
+
+    class Handler(http.server.SimpleHTTPRequestHandler):
+        def do_GET(self):
+            if self.path == "/page.html":
+                body = html.encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            else:
+                body = b"X"
+                self.send_response(200)
+                self.send_header("Content-Length", "1")
+                self.end_headers()
+                self.wfile.write(body)
+
+        def log_message(self, *a):  # silence
+            pass
+
+    with socketserver.TCPServer(("127.0.0.1", 0), Handler) as httpd:
+        port = httpd.server_address[1]
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        policy = NetworkPolicy(
+            block_private=False,  # reach the local fixture
+            blocked_domains=("blocked.invalid",),
+        )
+        with BrowserTool(network_policy=policy) as tool:
+            url = f"http://127.0.0.1:{port}/page.html"
+            assert not tool.execute(action="navigate", url=url).is_error
+            # wait for the subresource requests to be routed
+            deadline = time.time() + 5
+            while time.time() < deadline:
+                if any("blocked.invalid" in e.get("url", "") for e in tool._security_events):
+                    break
+                time.sleep(0.1)
+        blocked = [e for e in tool._security_events if "blocked.invalid" in e.get("url", "")]
+        assert blocked, "blocked subresource was not intercepted"
+        assert blocked[0]["decision"] == "block"
+        # the allowed same-origin image went through (aggregate telemetry)
+        assert tool._request_telemetry.get("image", 0) >= 1
+        httpd.shutdown()
+
+
 def test_real_navigation_invalidates_som(tmp_path):
     first = _mk_page(tmp_path, "one", '<a id="x">Go</a>')
     second = _mk_page(tmp_path, "two", "<p>changed</p>")
