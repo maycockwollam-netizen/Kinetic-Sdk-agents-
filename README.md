@@ -186,6 +186,16 @@ model works):
   change happened, retrying with backoff until confirmed (pairs with the
   self-healing retries).
 
+**Token & structure controls** (all vision actions):
+- Screenshots default to **JPEG** (`jpeg=`, `quality=`) instead of PNG to cut
+  token cost; `selector=` zooms one element and `clip=` a sub-region for crisp
+  small text.
+- `reference_image=` (base64) attaches an earlier screenshot so the model can
+  compare **before/after** in one turn.
+- `json=true` (or `schema=`) forces the model to answer with **one JSON value**,
+  parsed + validated against the JSON Schema, so agents get structured data
+  (field lists, button states, read text) instead of prose.
+
 Interactive actions (`click`, `type`, `hover`, `select_option`) are
 **self-healing**: on a transient timeout/selector-not-found they re-wait with
 a growing backoff (default 3 retries, tunable via `retries`), keeping the

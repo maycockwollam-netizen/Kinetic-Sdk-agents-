@@ -50,24 +50,34 @@ class ConversationState:
         return msg
 
     def add_user_message_with_image(
-        self, text: str, image_base64: str, media_type: str = "image/png"
+        self,
+        text: str,
+        image_base64: str,
+        media_type: str = "image/png",
+        *,
+        extra_images: list[dict[str, Any]] | None = None,
     ) -> Message:
         """Append a multimodal user turn in Anthropic content-block form.
 
         ``image_base64`` is intentionally kept out of a text field: provider
         clients can forward the structured block without corrupting binary
         data or needlessly stringifying it.
+
+        ``extra_images`` adds further image blocks to the same turn — e.g. a
+        before/after pair — so a multimodal model can compare screenshots at
+        once. Each entry follows the Anthropic image-block shape
+        ``{"type": "image", "source": {type, media_type, data}}``.
         """
-        msg: Message = {
-            "role": "user",
-            "content": [
-                {"type": "text", "text": text},
-                {
-                    "type": "image",
-                    "source": {"type": "base64", "media_type": media_type, "data": image_base64},
-                },
-            ],
-        }
+        content: list[dict[str, Any]] = [
+            {"type": "text", "text": text},
+            {
+                "type": "image",
+                "source": {"type": "base64", "media_type": media_type, "data": image_base64},
+            },
+        ]
+        if extra_images:
+            content.extend(extra_images)
+        msg: Message = {"role": "user", "content": content}
         self.messages.append(msg)
         self._enforce_cap()
         return msg
