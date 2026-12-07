@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import base64
+import enum
 import fnmatch
+import ipaddress
 import json
 import os
 import re
 import time
+import uuid
 import weakref
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
 from urllib.parse import parse_qs, urlparse
@@ -19,6 +23,40 @@ from kinetic_sdk.secret.value import SecretValue
 from kinetic_sdk.tool.base import Tool, ToolResult
 from kinetic_sdk.tool.validation import validate_value
 from kinetic_sdk.workspace.base import WorkspaceBase, WorkspaceError
+
+
+class SandboxMode(enum.Enum):
+    """How strictly a sandbox (Docker CDP) launch is required.
+
+    * ``LOCAL`` — run headless Chromium on the agent host (no sandbox).
+    * ``PREFERRED`` — try the Docker CDP sandbox, fall back to local if it
+      cannot start (the historical behaviour).
+    * ``REQUIRED`` — *fail closed*: if the Docker CDP sandbox is unavailable,
+      refuse to launch rather than silently running an unsandboxed local
+      browser on the host.
+    """
+
+    LOCAL = "local"
+    PREFERRED = "preferred"
+    REQUIRED = "required"
+
+
+@dataclass
+class _Tab:
+    """Per-tab state: the live page plus observation/SoM metadata.
+
+    Kept separate per tab so switching tabs never leaks another tab's SoM
+    targets, URL, or last-observed state (e.g. a stale ``data-md-click-index``
+    left on the DOM of a navigated-away page).
+    """
+
+    page: Any
+    url: str = ""
+    title: str = ""
+    #: SoM generation id; bumped on annotate and invalidated on navigation.
+    som_generation: str | None = None
+    som_targets: dict[int, dict[str, Any]] = field(default_factory=dict)
+
 
 # CDP port used when launching the browser inside a ``DockerWorkspace``.
 _CDP_PORT = 9222
@@ -54,6 +92,17 @@ _VISION_SYSTEM = (
     "and UI elements precisely and concisely from the provided screenshot, "
     "focusing on what the agent needs to act on. State uncertainty, don't invent."
 )
+
+#: JSON Schema the vision model's ``vision_action`` grounding must satisfy.
+_VISION_ACTION_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "label": {"type": "integer", "minimum": 1},
+        "action": {"type": "string"},
+    },
+    "required": ["label", "action"],
+    "additionalProperties": False,
+}
 
 #: System prompt for ``visual_verify``: a strict yes/no binary check.
 _VISION_VERIFY_SYSTEM = (
@@ -158,7 +207,7 @@ class BrowserTool(Tool):
                 "evaluate", "network_block", "get_storage_state", "set_cookies",
                 "get_accessibility_tree", "export_har", "persist_session", "load_session",
                 "describe_page", "annotate_som", "click_label", "click_at",
-                "visual_verify",
+                "visual_verify", "observe_page", "vision_action", "verify_action",
             ]},
             "url": {"type": "string"},
             "text": {"type": "string"},
@@ -172,6 +221,11 @@ class BrowserTool(Tool):
             "schema": {"type": "object", "description": "JSON Schema the parsed answer must satisfy (used with json=true)."},
             "x": {"type": "integer", "minimum": 0, "description": "Pixel x-coordinate for click_at."},
             "y": {"type": "integer", "minimum": 0, "description": "Pixel y-coordinate for click_at."},
+            "interaction": {"type": "string",
+                            "description": "Forced act for vision_action (click/double_click/hover/fill/type/select/scroll_into_view); defaults to what the vision model chooses."},
+            "verify": {"type": "boolean", "description": "Run verification after the action (vision_action)."},
+            "expect": {"type": "string", "description": "verify_action DOM check expectation: present (default) or absent."},
+            "screenshot": {"type": "boolean", "description": "observe_page: also capture a screenshot (stored in metadata)."},
             "value": {"type": "string", "description": "Option value to select for select_option."},
             "key": {"type": "string", "description": "Keyboard key to press, e.g. Enter, Tab, Escape."},
             "name": {"type": "string", "description": "Download filename (as listed by get_downloads) to save into the workspace."},
@@ -200,6 +254,7 @@ class BrowserTool(Tool):
         *,
         encryption_key: SecretValue | str | bytes | None = None,
         vision_llm: LLMClient | None = None,
+        sandbox_mode: SandboxMode | str = SandboxMode.PREFERRED,
     ) -> None:
         self.workspace = workspace
         #: Fernet key for ``persist_session`` / ``load_session``. The caller
@@ -209,11 +264,15 @@ class BrowserTool(Tool):
         #: read a screenshot. The SDK's client translation already forwards
         #: base64 image blocks to providers, so any multimodal model works.
         self._vision_llm = vision_llm
-        #: index -> {tag, text, type} from the last ``annotate_som`` run.
-        self._som_targets: dict[int, dict[str, Any]] = {}
+        self.sandbox_mode = (
+            sandbox_mode
+            if isinstance(sandbox_mode, SandboxMode)
+            else SandboxMode(str(sandbox_mode))
+        )
         self._playwright: Any = None
         self._browser: Any = None
-        self._pages: list[Any] = []
+        #: Per-tab state; SoM targets live here, not on a shared dict.
+        self._tabs: list[_Tab] = []
         self._active_index = 0
         self._console_logs: list[dict[str, str]] = []
         self._network_requests: list[dict[str, Any]] = []
@@ -253,7 +312,7 @@ class BrowserTool(Tool):
                 self._playwright.stop()
             except Exception:
                 pass
-        self._pages = []
+        self._tabs = []
         self._active_index = 0
         self._browser = self._playwright = None
 
@@ -279,11 +338,16 @@ class BrowserTool(Tool):
             except Exception:
                 pass
         self._browser = None
-        self._pages = []
+        self._tabs = []
         self._active_index = 0
 
     def _ensure_browser(self) -> Any:
-        """Return a live browser, re-launching it if the current one died."""
+        """Return a live browser, re-launching it if the current one died.
+
+        Honours :attr:`sandbox_mode`: ``REQUIRED`` fails closed instead of
+        silently running an unsandboxed local browser when the Docker CDP
+        sandbox cannot start.
+        """
         if self._browser is not None:
             try:
                 if self._browser.is_connected():
@@ -294,6 +358,11 @@ class BrowserTool(Tool):
         self._start_playwright()
         browser, mode = self._try_launch_via_workspace()
         if browser is None:
+            if self.sandbox_mode is SandboxMode.REQUIRED:
+                raise ValueError(
+                    "sandbox mode is 'required' but the Docker CDP sandbox is "
+                    "unavailable; refusing to run an unsandboxed local browser"
+                )
             browser = self._playwright.chromium.launch(headless=True)
             mode = "local"
         self._browser = browser
@@ -363,22 +432,35 @@ class BrowserTool(Tool):
     def _ensure_active_page(self) -> Any:
         """Return the active page, creating/recovering it as needed."""
         browser = self._ensure_browser()
-        if self._pages:
-            page = self._pages[self._active_index]
+        if self._tabs:
+            page = self._tabs[self._active_index].page
             try:
                 if not page.is_closed():
                     return page
             except Exception:
                 pass
             # Active page died -> drop it and fall through to create a new one.
-            self._pages.pop(self._active_index)
-            if self._active_index >= len(self._pages):
-                self._active_index = max(0, len(self._pages) - 1)
+            self._tabs.pop(self._active_index)
+            if self._active_index >= len(self._tabs):
+                self._active_index = max(0, len(self._tabs) - 1)
         page = browser.new_page()
         self._attach_handlers(page)
-        self._pages.append(page)
-        self._active_index = len(self._pages) - 1
+        self._tabs.append(_Tab(page=page))
+        self._active_index = len(self._tabs) - 1
         return page
+
+    def _active_tab(self) -> _Tab:
+        """The tab state behind the active page (must exist)."""
+        return self._tabs[self._active_index]
+
+    @property
+    def _pages(self) -> list[Any]:
+        """Back-compat view of live page refs (internal code uses ``_tabs``)."""
+        return [tab.page for tab in self._tabs]
+
+    @_pages.setter
+    def _pages(self, pages: list[Any]) -> None:
+        self._tabs = [_Tab(page=page) for page in pages]
 
     def _attach_handlers(self, page: Any) -> None:
         page.on("console", self._record_console)
@@ -531,11 +613,20 @@ class BrowserTool(Tool):
     # -- action dispatch -----------------------------------------------------
 
     def execute(self, action: str, **params: Any) -> ToolResult:  # type: ignore[override]
-        """Run one browser action, recovering once from a crash/close."""
+        """Run one browser action, recovering once from a runtime crash/close.
+
+        Configuration/validation errors (:class:`ValueError`) are returned
+        immediately — relaunching the browser cannot fix a bad argument and
+        would only waste time and mask the real problem.
+        """
         try:
             return self._execute_once(action, params)
         except ImportError:
             raise
+        except ValueError as exc:
+            return ToolResult(
+                error=f"browser {action} failed: {type(exc).__name__}: {exc}"
+            )
         except Exception as exc:
             if self._recover():
                 try:
@@ -567,7 +658,18 @@ class BrowserTool(Tool):
         page = self._ensure_active_page()
         if action == "navigate":
             url = self._required_string(params, "url")
+            nav_error = self._validate_navigation(url)
+            if nav_error:
+                return ToolResult(error=nav_error)
             page.goto(url)
+            tab = self._active_tab()
+            # navigation invalidates any previously annotated SoM on this tab
+            self._invalidate_som(tab)
+            try:
+                tab.url = page.url
+                tab.title = page.title()
+            except Exception:
+                pass
             return ToolResult(output=f"navigated to {url}")
         if action == "click":
             selector = self._required_string(params, "selector")
@@ -667,6 +769,12 @@ class BrowserTool(Tool):
             return self._click_at(page, params)
         if action == "visual_verify":
             return self._visual_verify(page, params)
+        if action == "observe_page":
+            return self._observe_page(page, params)
+        if action == "verify_action":
+            return self._verify_action(page, params)
+        if action == "vision_action":
+            return self._vision_action(page, params)
         return ToolResult(error=f"unsupported browser action: {action!r}")
 
     def _evaluate(self, page: Any, params: dict[str, Any]) -> ToolResult:
@@ -703,8 +811,8 @@ class BrowserTool(Tool):
             raise ValueError("patterns must be strings")
         clean = [p for p in patterns if p]
         self._block_patterns = list(clean)
-        for page in self._pages:
-            self._attach_routing(page)
+        for tab in self._tabs:
+            self._attach_routing(tab.page)
         if clean:
             return ToolResult(output=f"blocking {len(clean)} pattern(s)")
         return ToolResult(output="network blocking cleared")
@@ -943,15 +1051,60 @@ class BrowserTool(Tool):
             return ToolResult(output=parsed)
         return ToolResult(output=content or "(model returned no description)")
 
+    def _target_ok(self, page: Any, selector: str) -> bool:
+        """True only when *selector* resolves to exactly one attached, visible,
+        enabled element. Refuses ambiguous / detached / hidden / disabled
+        targets so we never click the wrong thing."""
+        try:
+            loc = page.locator(selector)
+            return bool(loc.count() == 1 and loc.is_visible() and loc.is_enabled())
+        except Exception:
+            return False
+
+    @staticmethod
+    def _is_private_host(host: str) -> bool:
+        """True for localhost, private/loopback/link-local/reserved IPs, and
+        ``*.local`` hosts — the SSRF-style profile navigation is blocked for."""
+        lowered = host.lower()
+        if lowered in ("localhost", "metadata.google.internal"):
+            return True
+        if lowered.endswith(".local"):
+            return True
+        try:
+            addr = ipaddress.ip_address(lowered)
+        except ValueError:
+            return False  # a real hostname; resolved by the network, not us
+        return addr.is_private or addr.is_loopback or addr.is_link_local or addr.is_reserved
+
+    @staticmethod
+    def _validate_navigation(url: str) -> str | None:
+        """Return an error message when *url* must not be navigated to, else None."""
+        parsed = urlparse(url)
+        if parsed.scheme not in ("http", "https"):
+            return f"navigation blocked: scheme {parsed.scheme!r} is not allowed (http/https only)"
+        host = parsed.hostname
+        if host is None:
+            return "navigation blocked: URL has no host"
+        if BrowserTool._is_private_host(host):
+            return f"navigation blocked: host {host!r} is not reachable from this agent"
+        return None
+
+    def _invalidate_som(self, tab: _Tab) -> None:
+        """Mark a tab's SoM targets stale (navigation / DOM churn)."""
+        tab.som_generation = None
+        tab.som_targets = {}
+
     def _annotate_som(self, page: Any, params: dict[str, Any]) -> ToolResult:
-        """Number interactive elements with an overlay so vision can click exactly."""
+        """Number interactive elements with an overlay, scoped to the active tab."""
         try:
             targets = page.evaluate(_SOM_SCRIPT)
         except Exception as exc:
             return ToolResult(error=f"annotate_som failed: {exc}")
         if not isinstance(targets, list):
             targets = []
-        self._som_targets = {
+        tab = self._active_tab()
+        tab.som_generation = str(uuid.uuid4())
+        tab.som_targets = {
             t["index"]: t
             for t in targets
             if isinstance(t, dict) and isinstance(t.get("index"), int)
@@ -961,11 +1114,12 @@ class BrowserTool(Tool):
         except ValueError as exc:
             return ToolResult(error=str(exc))
         return ToolResult(
-            output=[self._som_targets[i] for i in sorted(self._som_targets)],
+            output=[tab.som_targets[i] for i in sorted(tab.som_targets)],
             metadata={
                 "image_base64": base64.b64encode(image).decode("ascii"),
                 "media_type": media,
-                "count": len(self._som_targets),
+                "count": len(tab.som_targets),
+                "som_generation": tab.som_generation,
             },
         )
 
@@ -973,11 +1127,23 @@ class BrowserTool(Tool):
         index = params.get("index")
         if not isinstance(index, int) or isinstance(index, bool) or index <= 0:
             raise ValueError("index must be a positive integer (see annotate_som)")
+        tab = self._active_tab()
+        if tab.som_generation is None or index not in tab.som_targets:
+            return ToolResult(
+                error=f"label {index} is stale (re-run annotate_som for current labels)"
+            )
         selector = f'[data-md-click-index="{index}"]'
+        if not self._target_ok(page, selector):
+            return ToolResult(
+                error=f"label {index} target is detached, hidden, disabled or ambiguous"
+            )
         retries = self._interact_with_retry(
             page, lambda: page.click(selector, timeout=self._timeout(params)), params
         )
-        return ToolResult(output=f"clicked label {index}{self._retry_suffix(retries)}")
+        return ToolResult(
+            output=f"clicked label {index}{self._retry_suffix(retries)}",
+            metadata={"som_generation": tab.som_generation},
+        )
 
     def _click_at(self, page: Any, params: dict[str, Any]) -> ToolResult:
         x = params.get("x")
@@ -986,6 +1152,11 @@ class BrowserTool(Tool):
             raise ValueError("x must be a non-negative integer")
         if not isinstance(y, int) or isinstance(y, bool) or y < 0:
             raise ValueError("y must be a non-negative integer")
+        vp = self._viewport(page)
+        if x >= vp["width"] or y >= vp["height"]:
+            return ToolResult(
+                error=f"click coordinates ({x},{y}) are outside the viewport {vp}"
+            )
         retries = self._interact_with_retry(
             page, lambda: page.mouse.click(x, y), params
         )
@@ -1028,6 +1199,187 @@ class BrowserTool(Tool):
             if last.strip().upper().startswith("YES"):
                 return ToolResult(output=f"verified{self._retry_suffix(attempt)}")
         return ToolResult(error=f"not verified after {retries} retries: {last}")
+
+    @staticmethod
+    def _safe_call(callable_: Any, default: Any = "") -> Any:
+        try:
+            return callable_()
+        except Exception:
+            return default
+
+    def _viewport(self, page: Any) -> dict[str, int]:
+        vp = self._safe_call(page.viewport_size, None)
+        if isinstance(vp, dict):
+            return {k: int(v) for k, v in vp.items() if k in ("width", "height")}
+        return {"width": 1280, "height": 720}
+
+    # -- orchestration: observe / vision_action / verify -----------------------
+
+    def _observe_page(self, page: Any, params: dict[str, Any]) -> ToolResult:
+        """A structured observation of the active tab (no unneeded screenshots).
+
+        Screenshots are only attached when ``screenshot=true`` (for vision),
+        and stored in ``metadata`` — never in ``output`` — so callers that
+        just need DOM facts don't pay token cost.
+        """
+        tab = self._active_tab()
+        som = [tab.som_targets[i] for i in sorted(tab.som_targets)]
+        obs: dict[str, Any] = {
+            "tab": self._active_index,
+            "url": self._safe_call(lambda: page.url),
+            "title": self._safe_call(page.title),
+            "viewport": self._viewport(page),
+            "som_generation": tab.som_generation,
+            "som": som,
+        }
+        axtree = self._accessibility_tree(page, {"max_chars": 8_000})
+        obs["accessibility"] = axtree.output
+        metadata: dict[str, Any] = {}
+        if params.get("screenshot"):
+            try:
+                image = page.screenshot(type="png")
+                metadata["image_base64"] = base64.b64encode(image).decode("ascii")
+            except Exception as exc:
+                metadata["image_error"] = str(exc)
+        return ToolResult(output=obs, metadata=metadata)
+
+    def _classify_verify(self, text: str) -> str:
+        token = (text or "").strip().upper()
+        if token.startswith("YES"):
+            return "SUCCESS"
+        if token.startswith("NO"):
+            return "FAILURE"
+        return "UNCERTAIN"
+
+    def _verify_action(self, page: Any, params: dict[str, Any]) -> ToolResult:
+        """Verify a post-action state, classifying SUCCESS/FAILURE/UNCERTAIN/TIMEOUT.
+
+        A DOM ``selector`` gives a deterministic, vision-free check (``expect``
+        ``present`` or ``absent``); otherwise the vision model answers YES/NO.
+        """
+        task = self._required_string(params, "task")
+        selector = params.get("selector")
+        expect = params.get("expect", "present")
+        if isinstance(selector, str) and selector:
+            try:
+                present = self._target_ok(page, selector)
+            except Exception:
+                present = False
+            ok = present if expect == "present" else not present
+            return ToolResult(
+                output="SUCCESS" if ok else "FAILURE",
+                metadata={"mode": "dom", "selector": selector,
+                          "expected": expect, "present": present},
+            )
+        if self._vision_llm is None:
+            return ToolResult(
+                error="no vision_llm configured; pass a selector for DOM-based verify"
+            )
+        try:
+            image, media = self._capture(page, params)
+            response = self._vision_llm.chat(
+                self._vision_message(f"Answer YES or NO.\n{task}", [(image, media)]),
+                system=_VISION_VERIFY_SYSTEM,
+            )
+        except Exception as exc:
+            return ToolResult(output="TIMEOUT", metadata={"error": str(exc)})
+        last = response.content or ""
+        status = self._classify_verify(last)
+        return ToolResult(output=status, metadata={"note": last})
+
+    def _act_on_element(
+        self, page: Any, interaction: str, selector: str, text: str | None
+    ) -> ToolResult:
+        """Execute a bounded interactive action on a grounded element."""
+        try:
+            if interaction == "click":
+                page.click(selector)
+            elif interaction == "double_click":
+                page.dblclick(selector)
+            elif interaction == "hover":
+                page.hover(selector)
+            elif interaction in ("fill", "type") :
+                page.fill(selector, self._required_string({"text": text}, "text"))
+            elif interaction == "select":
+                page.select_option(selector, self._required_string({"value": text}, "value"))
+            elif interaction == "scroll_into_view":
+                page.locator(selector).scroll_into_view_if_needed()
+            else:
+                return ToolResult(error=f"unsupported interaction: {interaction!r}")
+        except Exception as exc:
+            return ToolResult(error=f"action {interaction} failed: {exc}")
+        return ToolResult(output=f"{interaction} performed")
+
+    def _vision_action(self, page: Any, params: dict[str, Any]) -> ToolResult:
+        """Ground a natural-language target via SoM, act, and optionally verify.
+
+        OBSERVE(som+screenshot) -> UNDERSTAND/GROUND(vision returns a numbered
+        label as JSON, validated) -> ACT(bounded) -> VERIFY(optional).
+
+        Bounded: a model reply that fails validation is retried at most
+        once, then the loop reports failure — never an unbounded loop.
+        """
+        task = self._required_string(params, "task")
+        if self._vision_llm is None:
+            return ToolResult(
+                error="no vision_llm configured; vision_action needs a vision model"
+            )
+        tab = self._active_tab()
+        self._annotate_som(page, params)  # fresh generation for THIS tab
+        max_attempts = 2
+        last_err = ""
+        for attempt in range(max_attempts):
+            try:
+                image, media = self._capture(page, params)
+            except Exception as exc:
+                return ToolResult(error=f"failed to capture screenshot: {exc}")
+            prompt = (
+                "You are a browser agent looking at a screenshot with numbered "
+                f"[N] labels over interactive elements. Element map: {json.dumps(tab.som_targets, ensure_ascii=False)}\n"
+                f"Task: {task}\n"
+                'Return ONLY valid JSON: {"label": <int>, "action": "<click|double_click|hover|fill|select|scroll_into_view>"}'
+            )
+            try:
+                response = self._vision_llm.chat(
+                    self._vision_message(prompt, [(image, media)]), system=_VISION_SYSTEM
+                )
+            except Exception as exc:
+                return ToolResult(error=f"vision model failed: {exc}")
+            parsed, err = self._parse_grounding(response.content or "")
+            if err is not None:
+                last_err = err
+                continue
+            label = parsed.get("label")
+            interaction = parsed.get("action", "click")
+            if not isinstance(label, int) or isinstance(label, bool) or label <= 0 \
+                    or label not in tab.som_targets:
+                last_err = f"label {label!r} is not a valid numbered target"
+                continue
+            selector = f'[data-md-click-index="{label}"]'
+            if not self._target_ok(page, selector):
+                return ToolResult(
+                    error=f"grounded target {label} is detached/hidden/disabled; re-observe"
+                )
+            acted = self._act_on_element(page, interaction, selector, params.get("text"))
+            evidence = {
+                "action": interaction, "label": label, "tab": self._active_index,
+                "som_generation": tab.som_generation,
+            }
+            if acted.is_error:
+                return ToolResult(error=acted.error, metadata=evidence)
+            if params.get("verify"):
+                verification = self._verify_action(page, {"task": task})
+                evidence["verification"] = verification.output
+                evidence["verify_status"] = verification.output
+            evidence["status"] = "SUCCESS"
+            return ToolResult(output=f"{interaction} on label {label}", metadata=evidence)
+        return ToolResult(error=f"vision_action could not ground a target: {last_err or 'invalid model reply'}")
+
+    def _parse_grounding(self, content: str) -> tuple[dict[str, Any], str | None]:
+        value, err = self._parse_json_content(content, _VISION_ACTION_SCHEMA)
+        if err is not None:
+            return {}, err
+        return value, None
 
     def _scroll(self, page: Any, params: dict[str, Any]) -> ToolResult:
         direction = params.get("direction", "down")
@@ -1109,7 +1461,8 @@ class BrowserTool(Tool):
     def _tab_action(self, action: str, params: dict[str, Any]) -> ToolResult:
         if action == "list_tabs":
             tabs = []
-            for i, page in enumerate(self._pages):
+            for i, tab in enumerate(self._tabs):
+                page = tab.page
                 try:
                     tabs.append({"index": i, "url": page.url, "title": page.title(),
                                  "active": i == self._active_index})
@@ -1121,23 +1474,23 @@ class BrowserTool(Tool):
             browser = self._ensure_browser()
             page = browser.new_page()
             self._attach_handlers(page)
-            self._pages.append(page)
-            self._active_index = len(self._pages) - 1
+            self._tabs.append(_Tab(page=page))
+            self._active_index = len(self._tabs) - 1
             return ToolResult(output=f"opened tab {self._active_index}")
         if action == "close_tab":
-            if not self._pages:
+            if not self._tabs:
                 return ToolResult(error="no open tabs")
-            page = self._pages.pop(self._active_index)
+            removed = self._tabs.pop(self._active_index)
             try:
-                page.close()
+                removed.page.close()
             except Exception:
                 pass
-            if self._active_index >= len(self._pages):
-                self._active_index = max(0, len(self._pages) - 1)
+            if self._active_index >= len(self._tabs):
+                self._active_index = max(0, len(self._tabs) - 1)
             return ToolResult(output="tab closed")
         if action == "switch_tab":
             index = params.get("index")
-            if not isinstance(index, int) or index < 0 or index >= len(self._pages):
+            if not isinstance(index, int) or index < 0 or index >= len(self._tabs):
                 return ToolResult(error=f"tab index out of range: {index!r}")
             self._active_index = index
             return ToolResult(output=f"switched to tab {index}")

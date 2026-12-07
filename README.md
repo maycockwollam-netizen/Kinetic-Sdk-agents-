@@ -196,6 +196,35 @@ model works):
   parsed + validated against the JSON Schema, so agents get structured data
   (field lists, button states, read text) instead of prose.
 
+### Orchestration (Vision Engine)
+
+High-level loop `observe → understand/ground → act → verify → recover`:
+
+- **`observe_page`** — a structured observation of the active tab (URL, title,
+  viewport, bounded accessibility tree, current SoM). Screenshots are only
+  captured on demand (`screenshot=true`) and kept in `metadata`, never in the
+  text output, so callers that just need DOM facts pay no token cost.
+- **`verify_action`** — post-action check classified `SUCCESS` / `FAILURE` /
+  `UNCERTAIN` / `TIMEOUT`. With a `selector` it's a deterministic vision-free
+  DOM check (`expect: present|absent`); otherwise it classifies the vision
+  model's YES/NO reply (`SUCCESS`/`FAILURE`) or `UNCERTAIN`; a vision-call
+  failure is reported `TIMEOUT`.
+- **`vision_action`** — take a natural-language target, fresh-annotate the
+  active tab, have the vision model return a validated SoM label + action as
+  JSON, ground it (label must exist, element attached/visible/enabled), act
+  with a bounded interactive call, and optionally `verify`. Invalid or
+  unverifiable targets are refused — the loop is bounded (never unbounded).
+
+### Sandbox & navigation policy
+
+- `BrowserTool(sandbox_mode=...)`: `preferred` (default: try Docker CDP, else
+  local), `required` (**fail closed**: refuse to run an unsandboxed local
+  browser when the Docker CDP sandbox is unavailable), `local`.
+- SoM state is **per-tab** with a generation id; navigation invalidates it and
+  `click_label` refuses stale/detached/hidden/disabled/ambiguous targets.
+- `navigate` is policy-checked: only `http(s)`, and private / loopback /
+  link-local / `*.local` hosts are refused.
+
 Interactive actions (`click`, `type`, `hover`, `select_option`) are
 **self-healing**: on a transient timeout/selector-not-found they re-wait with
 a growing backoff (default 3 retries, tunable via `retries`), keeping the
