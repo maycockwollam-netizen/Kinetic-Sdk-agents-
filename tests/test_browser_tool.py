@@ -55,6 +55,15 @@ class FakeRoute:
         self.continued = True
 
 
+class FakeAccessibility:
+    def __init__(self, tree=None):
+        self.tree = tree
+
+    def snapshot(self):
+        # a callable tree means "call it" (used to simulate a raising snapshot)
+        return self.tree() if callable(self.tree) else self.tree
+
+
 class FakePage:
     def __init__(self, url="about:blank", title="Tab"):
         self.url = url
@@ -70,6 +79,7 @@ class FakePage:
         self.reloads = 0
         self.context = FakeContext()
         self.routes = []
+        self.accessibility = FakeAccessibility({"role": "textbox", "name": "Search"})
 
     def is_closed(self):
         return self._closed
@@ -1036,3 +1046,38 @@ def test_attach_routing_skips_when_no_block_patterns():
     tool = _page_tool(page)
     tool._attach_routing(page)  # _block_patterns is empty -> no route registered
     assert page.routes == []
+# --- accessibility tree --------------------------------------------------------
+
+def test_get_accessibility_tree_returns_json():
+    page = FakePage()
+    page.accessibility = FakeAccessibility({"role": "textbox", "name": "Search"})
+    tool = _page_tool(page)
+    result = tool.execute(action="get_accessibility_tree")
+    assert not result.is_error
+    import json as _json
+    assert _json.loads(result.output) == {"role": "textbox", "name": "Search"}
+
+
+def test_get_accessibility_tree_respects_max_chars():
+    page = FakePage()
+    big = {"role": "textbox", "name": "x" * 1000}
+    page.accessibility = FakeAccessibility(big)
+    tool = _page_tool(page)
+    result = tool.execute(action="get_accessibility_tree", max_chars=50)
+    assert result.output.endswith("...(truncated)")
+    assert len(result.output) == 50 + len("...(truncated)")
+
+
+def test_get_accessibility_tree_handles_none_and_errors():
+    page = FakePage()
+    page.accessibility = FakeAccessibility(None)
+    tool = _page_tool(page)
+    assert tool.execute(action="get_accessibility_tree").output == ""
+
+    page2 = FakePage()
+    page2.accessibility = FakeAccessibility(
+        lambda: (_ for _ in ()).throw(RuntimeError("a11y unavailable"))
+    )
+    tool2 = _page_tool(page2)
+    get = tool2.execute(action="get_accessibility_tree")
+    assert get.output == ""

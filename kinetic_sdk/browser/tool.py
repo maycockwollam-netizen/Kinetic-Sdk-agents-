@@ -37,6 +37,10 @@ _MAX_EVALUATE_CHARS = 100_000
 #: Default cap on a ``snapshot`` action's ``body_text``.
 _DEFAULT_SNAPSHOT_CHARS = 8_000
 
+#: Default cap on the serialised accessibility tree (bigger than ``snapshot``
+#: because the tree is the semantic view agents actually act on).
+_DEFAULT_AXTREE_CHARS = 30_000
+
 
 class BrowserTool(Tool):
     """Control headless Playwright pages through a compact action schema.
@@ -72,6 +76,7 @@ class BrowserTool(Tool):
                 "get_text", "press", "hover", "select_option", "wait",
                 "wait_for_navigation", "save_download_to_workspace",
                 "evaluate", "network_block", "get_storage_state", "set_cookies",
+                "get_accessibility_tree",
             ]},
             "url": {"type": "string"},
             "selector": {"type": "string"},
@@ -91,7 +96,7 @@ class BrowserTool(Tool):
                        "description": "Scroll step in CSS pixels for up/down (default 500)."},
             "index": {"type": "integer", "minimum": 0},
             "timeout": {"type": "number", "minimum": 0},
-            "max_chars": {"type": "integer", "minimum": 0, "description": "Optional cap on a snapshot's body_text."},
+            "max_chars": {"type": "integer", "minimum": 0, "description": "Optional cap on returned text (snapshot body / accessibility tree)."},
         },
         "required": ["action"],
     }
@@ -375,6 +380,8 @@ class BrowserTool(Tool):
             return ToolResult(output=list(self._console_logs))
         if action == "get_network_requests":
             return ToolResult(output=list(self._network_requests))
+        if action == "get_accessibility_tree":
+            return self._accessibility_tree(page, params)
         if action == "wait_for_selector":
             page.wait_for_selector(
                 self._required_string(params, "selector"), timeout=self._timeout(params)
@@ -556,6 +563,28 @@ class BrowserTool(Tool):
                 "truncated": truncated,
             }
         )
+
+    def _accessibility_tree(self, page: Any, params: dict[str, Any]) -> ToolResult:
+        """Return the Playwright accessibility tree as capped JSON text.
+
+        The tree is the semantic, interaction-ready view of the page (roles +
+        accessible names) — far cheaper than a screenshot and easier to act on
+        than raw HTML. Access failures degrade to empty output, matching the
+        resilience of :meth:`_snapshot`.
+        """
+        raw = params.get("max_chars")
+        limit = _DEFAULT_AXTREE_CHARS if raw is None else max(0, int(raw))
+        try:
+            tree = page.accessibility.snapshot()
+        except Exception:
+            tree = None
+        if tree is None:
+            return ToolResult(output="")
+        text = json.dumps(tree, ensure_ascii=False, default=str)
+        truncated = len(text) > limit
+        if truncated:
+            text = text[:limit] + "...(truncated)"
+        return ToolResult(output=text)
 
     def _tab_action(self, action: str, params: dict[str, Any]) -> ToolResult:
         if action == "list_tabs":
