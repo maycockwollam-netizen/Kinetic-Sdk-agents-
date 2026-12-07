@@ -2021,6 +2021,91 @@ def test_route_handler_continues_public_https():
     tool._route_handler(route)
     assert route.continued and not route.aborted
 
+# --- PR #165: boundary verification + traceability ----------------------------
+
+def _make_route(url, resource_type="document"):
+    route = type("R", (), {})()
+    route.request = type("Req", (), {"url": url, "resource_type": resource_type})()
+    route.aborted = route.continued = False
+    route.abort = lambda: setattr(route, "aborted", True)
+    route.continue_ = lambda: setattr(route, "continued", True)
+    return route
+
+
+def test_route_handler_fail_closed_when_request_url_breaks():
+    class BoomReq:
+        @property
+        def url(self):
+            raise RuntimeError("renderer torn down")
+        resource_type = "xhr"
+
+    tool = _engine_tool([FakePage()])
+    route = type("R", (), {})()
+    route.request = BoomReq()
+    route.aborted = route.continued = False
+    route.abort = lambda: setattr(route, "aborted", True)
+    route.continue_ = lambda: setattr(route, "continued", True)
+    tool._route_handler(route)
+    assert route.aborted and not route.continued  # fail closed
+    ev = tool._security_events[-1]
+    assert ev["reason"] == "policy evaluation error"
+    assert ev["tab_id"] == 0
+
+
+def test_route_allowed_increments_telemetry_by_resource_type():
+    tool = BrowserTool()
+    route = FakeRoute("https://public.example.com/app.js")
+    route.request.resource_type = "script"
+    tool._route_handler(route)
+    assert route.continued
+    assert tool._request_telemetry["script"] == 1
+
+
+def test_route_subresource_iframe_xhr_all_checked():
+    tool = BrowserTool()  # restricted default
+    for url, label in [
+        ("http://10.1.2.3/pixel.gif", "image"),
+        ("http://192.168.0.2/frame", "iframe"),
+        ("http://172.16.0.1/api", "xhr"),
+        ("ws://example.com/socket", "websocket"),
+    ]:
+        route = _make_route(url, label)
+        tool._route_handler(route)
+        assert route.aborted, f"{label} {url} must be blocked"
+        assert tool._security_events[-1]["resource_type"] == label
+
+
+def test_redirect_chain_each_hop_checked():
+    tool = BrowserTool()
+    # a public first hop allowed, then a private redirect target blocked -> the
+    # redirect target is a NEW route request evaluated by the same handler
+    first = FakeRoute("https://public.example.com/start")
+    tool._route_handler(first)
+    assert first.continued
+    second = FakeRoute("http://169.254.169.254/latest/meta-data")
+    tool._route_handler(second)
+    assert second.aborted
+
+
+def test_security_events_capped():
+    from kinetic_sdk.browser.tool import _MAX_SECURITY_EVENTS
+    tool = _engine_tool([FakePage()])
+    for i in range(_MAX_SECURITY_EVENTS + 50):
+        tool._security_event(policy="x", resource_type="request",
+                             decision="block", reason=f"r{i}", url="u")
+    assert len(tool._security_events) == _MAX_SECURITY_EVENTS
+
+
+def test_route_block_events_carry_tab_id():
+    tool = _engine_tool([FakePage(), FakePage()])
+    tool._active_index = 1
+    tool.execute(action="switch_tab", index=1)
+    route = FakeRoute("http://192.168.0.9/x")
+    tool._route_handler(route)
+    assert route.aborted
+    assert tool._security_events[-1]["tab_id"] == 1
+
+
 def test_popup_becomes_isolated_tab():
     opener = FakePage()
     popup = FakePage(url="https://popup.example")
