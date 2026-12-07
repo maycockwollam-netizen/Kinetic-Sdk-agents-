@@ -1081,3 +1081,91 @@ def test_get_accessibility_tree_handles_none_and_errors():
     tool2 = _page_tool(page2)
     get = tool2.execute(action="get_accessibility_tree")
     assert get.output == ""
+
+# --- self-healing retry --------------------------------------------------------
+
+class FlakyActionPage(FakePage):
+    """Fails interactive actions N times with a Timeout, then succeeds."""
+
+    def __init__(self):
+        super().__init__()
+        self.failures = {"click": 0, "type": 0, "hover": 0, "select": 0}
+        self.clicked = []
+        self.filled = []
+        self.hovered = []
+        self.selected = []
+
+    def _maybe(self, key):
+        if self.failures.get(key, 0):
+            self.failures[key] -= 1
+            raise TimeoutError("Timeout 30000ms exceeded. waiting for selector")
+
+    def click(self, selector, timeout=None):
+        self._maybe("click")
+        self.clicked.append((selector, timeout))
+
+    def fill(self, selector, text, timeout=None):
+        self._maybe("type")
+        self.filled.append((selector, text, timeout))
+
+    def hover(self, selector):
+        self._maybe("hover")
+        self.hovered.append(selector)
+
+    def select_option(self, selector, value):
+        self._maybe("select")
+        self.selected.append((selector, value))
+
+
+def test_click_self_heals_after_transient_timeout():
+    page = FlakyActionPage()
+    page.failures["click"] = 2
+    tool = _page_tool(page)
+    result = tool.execute(action="click", selector="#go")
+    assert not result.is_error
+    assert result.output == "click completed (after 2 retries)"
+    assert page.clicked == [("#go", None)]  # the winning attempt
+
+
+def test_type_and_hover_report_retries():
+    page = FlakyActionPage()
+    page.failures["type"] = 1
+    tool = _page_tool(page)
+    assert tool.execute(action="type", selector="#in", text="hi").output == "text entered (after 1 retries)"
+    assert page.filled == [("#in", "hi", None)]
+
+    page2 = FlakyActionPage()
+    page2.failures["hover"] = 2
+    tool2 = _page_tool(page2)
+    assert tool2.execute(action="hover", selector="#menu").output == "hovered (after 2 retries)"
+    assert page2.hovered == ["#menu"]
+
+
+def test_retry_zero_attempts_succeeds_first_try():
+    page = FlakyActionPage()  # no failures -> succeeds immediately
+    tool = _page_tool(page)
+    n = tool._interact_with_retry(page, lambda: page.click("#go"), {"retries": 0})
+    assert n == 0
+    assert page.clicked == [("#go", None)]
+
+
+def test_interact_with_retry_rethrows_after_exhaustion():
+    page = FlakyActionPage()
+    page.failures["click"] = 10
+    tool = _page_tool(page)
+    with pytest.raises(TimeoutError):
+        tool._interact_with_retry(page, lambda: page.click("#go"), {"retries": 2})
+    assert page.failures["click"] == 7  # 1 initial + 2 retries consumed
+
+
+def test_retryability_classification():
+    assert BrowserTool._is_retryable(TimeoutError("Timeout 30s exceeded")) is True
+    assert BrowserTool._is_retryable(RuntimeError("waiting for selector #x")) is True
+    assert BrowserTool._is_retryable(RuntimeError("strict mode violation: 2 elements")) is False
+
+
+def test_retries_validation():
+    page = FlakyActionPage()
+    tool = _page_tool(page)
+    assert tool.execute(action="click", selector="#go", retries=99).is_error
+    assert tool.execute(action="click", selector="#go", retries="3").is_error
