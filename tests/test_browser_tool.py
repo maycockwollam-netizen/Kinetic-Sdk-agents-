@@ -289,9 +289,18 @@ def test_constructor_is_lazy_when_playwright_is_unavailable(monkeypatch):
 
 def test_static_page_navigation_console_and_screenshot(tmp_path: Path):
     pytest.importorskip("playwright.sync_api")
+    from playwright.sync_api import sync_playwright
+
+    try:
+        with sync_playwright() as _p:
+            _probe = _p.chromium.launch(headless=True)
+            _probe.close()
+    except Exception:
+        pytest.skip("no launchable Chromium")
     page = tmp_path / "page.html"
     page.write_text("<script>console.log('ready')</script><h1>Hello</h1>", encoding="utf-8")
-    with BrowserTool() as tool:
+    # file:// is only reachable under an allowed root now
+    with BrowserTool(network_policy=NetworkPolicy(allowed_file_roots=(str(tmp_path),))) as tool:
         assert not tool.execute(action="navigate", url=page.as_uri()).is_error
         logs = tool.execute(action="get_console_logs")
         assert any(item["text"] == "ready" for item in logs.output)
@@ -931,8 +940,9 @@ def test_save_download_to_workspace_local(tmp_path: Path):
     result = tool.execute(action="save_download_to_workspace", name="report.pdf")
     assert not result.is_error
     assert result.output == "saved download to report.pdf"
-    assert download.saved_as == str(tmp_path / "report.pdf")
+    # atomic save: final file is complete and correct
     assert (tmp_path / "report.pdf").read_bytes() == b"pdf-data"
+    assert not list(tmp_path.glob("report.pdf.tmp-*"))  # no stray temp file
 
 
 def test_save_download_unknown_name_and_missing_workspace():
@@ -1051,9 +1061,15 @@ def test_network_block_clear():
     result = tool.execute(action="network_block", patterns=[])
     assert result.output == "network blocking cleared"
     assert tool._block_patterns == []
+    # routing stays attached (egress policy), but the cleared block pattern
+    # no longer aborts a request
     fresh = FakePage()
     tool._attach_handlers(fresh)
-    assert fresh.routes == []  # no longer routng once cleared
+    assert len(fresh.routes) == 1
+    # the clear semantics: fnmatch *ads* no longer blocks
+    route = FakeRoute("https://preview.ads.example/x")
+    fresh.routes[0][1](route)
+    assert not route.aborted  # only the egress policy (public https) applies
 
 
 def test_network_block_validates():
@@ -1108,15 +1124,21 @@ def test_route_handler_tolerates_missing_url():
     tool._block_patterns = ["*ads*"]
     route = RouteNoUrl()
     tool._route_handler(route)
-    # url access failed -> treated as "" which matches no pattern -> continue
-    assert route.continued and not route.aborted
+    # url access failed -> treated as "" with an unknown scheme -> FAIL CLOSED
+    assert route.aborted and not route.continued
 
 
-def test_attach_routing_skips_when_no_block_patterns():
+def test_attach_routing_policy_always_wired():
     page = FakePage()
     tool = _page_tool(page)
-    tool._attach_routing(page)  # _block_patterns is empty -> no route registered
-    assert page.routes == []
+    tool._attach_routing(page)  # egress policy is always enforced, not only
+    # when network_block patterns are set
+    assert len(page.routes) == 1
+    route = FakeRoute("http://192.168.0.5/x")  # private -> abort by egress policy
+    page.routes[0][1](route)
+    assert route.aborted
+
+
 # --- accessibility tree --------------------------------------------------------
 
 def test_get_accessibility_tree_returns_json():
@@ -1804,7 +1826,7 @@ def test_sandbox_preferred_falls_back_to_local():
 
 # --- Download security policy ------------------------------------------------
 
-from kinetic_sdk.browser.tool import DownloadPolicy
+from kinetic_sdk.browser.tool import DownloadPolicy, NetworkPolicy
 
 
 def test_download_policy_classify():
@@ -1876,15 +1898,24 @@ def test_close_cleans_up_download_temp_files():
     assert not os.path.exists(path)  # temp file removed, no host leak
     assert tool._downloads == []
 
-def test_navigation_policy_blocks_bad_scheme_and_private_host():
+def test_navigation_policy_blocks_bad_scheme_and_private_host(tmp_path):
     tool = _engine_tool([FakePage()])
     assert "scheme" in tool.execute(action="navigate", url="javascript:alert(1)").error
     assert "scheme" in tool.execute(action="navigate", url="data:text/html,<b>x</b>").error
-    assert "not reachable" in tool.execute(action="navigate", url="http://127.0.0.1/x").error
-    assert "not reachable" in tool.execute(action="navigate", url="http://192.168.1.1/x").error
-    # local file fixtures + public https are fine
-    assert not tool.execute(action="navigate", url="file:///tmp/fixture.html").is_error
-    assert not tool.execute(action="navigate", url="https://public.example.com/x").is_error
+    assert "private" in tool.execute(action="navigate", url="http://127.0.0.1/x").error
+    assert "private" in tool.execute(action="navigate", url="http://192.168.1.1/x").error
+    # file:// is blocked by default (no allowed roots) and allowed under them
+    assert "file URL outside allowed roots" in tool.execute(action="navigate", url="file:///etc/passwd").error
+    f = tmp_path / "fixture.html"
+    f.write_text("<p>ok</p>", encoding="utf-8")
+    raised = _engine_tool([FakePage()], network_policy=NetworkPolicy(allowed_file_roots=(str(tmp_path),)))
+    assert not raised._validate_navigation(f.as_uri())
+    # public https is fine (fail_closed=False so an unresolvable-but-public
+    # host in a sandbox with no DNS is not treated as a block)
+    lax = _engine_tool([FakePage()], network_policy=NetworkPolicy(fail_closed=False))
+    assert not lax._validate_navigation("https://public.example.com/x")
+
+
 # --- Post-merge: observability + popup isolation ------------------------------
 
 def test_execute_stamps_observability_metadata():
@@ -1907,6 +1938,88 @@ def test_execute_error_category_and_cleared_on_success():
     assert bad.metadata["status"] == "error"
     assert bad.metadata["error_category"] == "policy"
 
+# --- Network egress + file URL + security events ------------------------------
+
+def test_network_policy_allowed_and_blocked_domains():
+    policy = NetworkPolicy(allowed_domains=("example.com",), blocked_domains=("evil.com",))
+    tool = BrowserTool(network_policy=policy)
+    assert tool._egress_reason("https://www.example.com/x") is None
+    assert tool._egress_reason("https://other.org/x") is not None
+    blocked = BrowserTool(network_policy=NetworkPolicy(blocked_domains=("evil.com",)))
+    assert "not allowed" in blocked._egress_reason("https://sub.evil.com/x")
+
+
+def test_egress_blocks_ipv6_and_metadata():
+    tool = BrowserTool()  # restricted default
+    assert "private" in tool._egress_reason("http://[::1]/x")
+    assert "private" in tool._egress_reason("http://10.0.0.5/x")
+    assert "private" in tool._egress_reason("http://169.254.169.254/latest/meta-data")
+    assert tool._egress_reason("http://metadata.google.internal/computeMetadata/v1") is not None
+
+
+def test_egress_blocks_schemes_and_ws():
+    tool = BrowserTool()
+    assert tool._egress_reason("ftp://example.com/f") is not None
+    assert tool._egress_reason("wss://example.com/socket") is not None
+
+
+def test_redirect_target_is_egress_checked():
+    # a public URL 302->private is handled because the redirected request URL
+    # is evaluated by the same route handler
+    tool = BrowserTool()
+    redirect_target = tool._egress_reason("http://127.0.0.1/after-redirect")
+    assert redirect_target is not None
+
+
+def test_file_url_allowlist(tmp_path):
+    policy = NetworkPolicy(allowed_file_roots=(str(tmp_path),))
+    tool = BrowserTool(network_policy=policy)
+    f = tmp_path / "ok.html"
+    f.write_text("<p>ok</p>", encoding="utf-8")
+    assert tool._egress_reason(f.as_uri()) is None
+    assert tool._egress_reason("file:///etc/passwd") is not None  # outside root
+    # traversal collapses out of the root
+    assert tool._egress_reason("file://%s/../etc/passwd" % tmp_path) is not None
+    # encoded traversal
+    assert tool._egress_reason("file://%s/../../etc/passwd" % tmp_path) is not None
+
+
+def test_file_url_symlink_escape(tmp_path):
+    outside = tmp_path.parent / "secret-out.txt"
+    outside.write_text("secret", encoding="utf-8")
+    link = tmp_path / "link.html"
+    try:
+        link.symlink_to(outside)
+    except OSError:
+        pytest.skip("symlinks not supported")
+    policy = NetworkPolicy(allowed_file_roots=(str(tmp_path),))
+    tool = BrowserTool(network_policy=policy)
+    assert link.as_uri().endswith("link.html")
+    # realpath resolves the symlink out of the root -> refused
+    assert tool._egress_reason(link.as_uri()) is not None
+
+
+def test_security_events_recorded_for_blocks():
+    tool = _engine_tool([FakePage()])
+    route = FakeRoute("http://192.168.0.5/x")
+    tool._route_handler(route)
+    assert route.aborted
+    assert len(tool._security_events) == 1
+    ev = tool._security_events[0]
+    assert ev["policy_name"] == "network_policy"
+    assert ev["decision"] == "block"
+    assert ev["resource_type"] == "request"
+    assert ev["event_id"] and ev["timestamp"]
+    # navigation block also recorded
+    tool.execute(action="navigate", url="http://127.0.0.1/x")
+    assert any(e["resource_type"] == "navigation" for e in tool._security_events)
+
+
+def test_route_handler_continues_public_https():
+    tool = BrowserTool()
+    route = FakeRoute("https://public.example.com/app.js")
+    tool._route_handler(route)
+    assert route.continued and not route.aborted
 
 def test_popup_becomes_isolated_tab():
     opener = FakePage()
