@@ -150,7 +150,8 @@ pip install -e ".[browser]"
 python -m playwright install chromium
 ```
 
-Actions: `navigate`, `click`, `type`, `screenshot`, `wait_for_selector`,
+Actions: `navigate`, `click`, `type`, `scroll`, `press`, `back`, `forward`,
+`reload`, `get_text`, `screenshot`, `snapshot`, `wait_for_selector`,
 `get_console_logs`, `get_network_requests`, plus multi-tab management
 (`new_tab`, `switch_tab`, `close_tab`, `list_tabs`) and `get_downloads`.
 
