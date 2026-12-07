@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import base64
+import fnmatch
+import json
 import os
+import re
 import time
 import weakref
 from typing import Any
@@ -13,6 +16,23 @@ from kinetic_sdk.workspace.base import WorkspaceBase, WorkspaceError
 
 # CDP port used when launching the browser inside a ``DockerWorkspace``.
 _CDP_PORT = 9222
+
+#: Denylist for ``evaluate`` — the tool refuses JS that reaches for cookies,
+#: local/session storage, or the network (fetch/XHR/WebSocket/eval). Page
+#: content is untrusted, so blocking these is fail-closed by design; it is a
+#: coarse guard, not a sandbox.
+_FORBIDDEN_JS = re.compile(
+    r"\b(document\.)?cookie\b|\blocalStorage\b|\bsessionStorage\b|"
+    r"\bfetch\s*\(|\bXMLHttpRequest\b|\bWebSocket\b|\beval\s*\(|"
+    r"\bnew\s+Function\b|\bdocument\.write\b",
+    re.IGNORECASE,
+)
+
+#: Broad route predicate used so ``network_block`` can decide per request.
+_ANY_URL = re.compile(".*")
+
+#: Cap on the stringified ``evaluate`` result before truncation kicks in.
+_MAX_EVALUATE_CHARS = 100_000
 
 #: Default cap on a ``snapshot`` action's ``body_text``.
 _DEFAULT_SNAPSHOT_CHARS = 8_000
@@ -51,6 +71,7 @@ class BrowserTool(Tool):
                 "get_downloads", "scroll", "back", "forward", "reload",
                 "get_text", "press", "hover", "select_option", "wait",
                 "wait_for_navigation", "save_download_to_workspace",
+                "evaluate", "network_block", "get_storage_state", "set_cookies",
             ]},
             "url": {"type": "string"},
             "selector": {"type": "string"},
@@ -59,6 +80,11 @@ class BrowserTool(Tool):
             "key": {"type": "string", "description": "Keyboard key to press, e.g. Enter, Tab, Escape."},
             "name": {"type": "string", "description": "Download filename (as listed by get_downloads) to save into the workspace."},
             "ms": {"type": "integer", "minimum": 1, "description": "Milliseconds to wait for the wait action."},
+            "js": {"type": "string", "description": "JavaScript to run in the page (network/storage/eval access is blocked)."},
+            "patterns": {"type": "array", "items": {"type": "string"},
+                         "description": "URL glob patterns to abort with network_block; empty list clears blocking."},
+            "cookies": {"type": "array", "items": {"type": "object"},
+                        "description": "Cookie objects to apply with set_cookies (as returned by get_storage_state)."},
             "direction": {"type": "string", "enum": ["up", "down", "top", "bottom"],
                           "description": "Scroll direction; up/down use the pixels step, top/bottom jump to the page edges."},
             "pixels": {"type": "integer", "minimum": 1,
@@ -86,6 +112,8 @@ class BrowserTool(Tool):
         #: Parallel to ``_downloads``: the Playwright download objects, held so
         #: ``save_download_to_workspace`` can stream them into the workspace.
         self._download_objects: list[Any] = []
+        #: URL patterns aborted by ``network_block`` (``fnmatch`` globs).
+        self._block_patterns: list[str] = []
         # "local" | "docker-cdp" — recorded after the first launch.
         self.launch_mode = "local"
 
@@ -241,6 +269,27 @@ class BrowserTool(Tool):
         page.on("request", self._record_request_start)
         page.on("response", self._record_response)
         page.on("download", self._record_download)
+        self._attach_routing(page)
+
+    def _attach_routing(self, page: Any) -> None:
+        """Wire the ``network_block`` route handler onto *page* if blocking is on."""
+        if not self._block_patterns:
+            return
+        try:
+            page.route(_ANY_URL, self._route_handler)
+        except Exception:  # page API may be unavailable on odd backends
+            pass
+
+    def _route_handler(self, route: Any) -> None:
+        try:
+            url = route.request.url
+        except Exception:
+            url = ""
+        blocked = any(fnmatch.fnmatch(url, pattern) for pattern in self._block_patterns)
+        if blocked:
+            route.abort()
+        else:
+            route.continue_()
 
     def _record_console(self, message: Any) -> None:
         self._console_logs.append({"type": message.type, "text": message.text})
@@ -368,7 +417,59 @@ class BrowserTool(Tool):
         if action == "wait_for_navigation":
             page.wait_for_load_state("load", timeout=self._timeout(params))
             return ToolResult(output="page load completed")
+        if action == "evaluate":
+            return self._evaluate(page, params)
+        if action == "network_block":
+            return self._network_block(params)
+        if action == "get_storage_state":
+            return ToolResult(output=page.context.storage_state())
+        if action == "set_cookies":
+            cookies = params.get("cookies")
+            if not isinstance(cookies, list) or not cookies:
+                raise ValueError("cookies must be a non-empty list of cookie objects")
+            page.context.add_cookies(cookies)
+            return ToolResult(output=f"set {len(cookies)} cookie(s)")
         return ToolResult(error=f"unsupported browser action: {action!r}")
+
+    def _evaluate(self, page: Any, params: dict[str, Any]) -> ToolResult:
+        """Run *js* in the page, refusing code that touches cookies/storage/network."""
+        js = self._required_string(params, "js")
+        forbidden = _FORBIDDEN_JS.search(js)
+        if forbidden:
+            raise ValueError(
+                f"evaluate blocked: expression matches forbidden pattern "
+                f"{forbidden.group(0)!r} (cookie/storage/network access is not allowed)"
+            )
+        return ToolResult(output=self._stringify(page.evaluate(js)))
+
+    @staticmethod
+    def _stringify(value: Any) -> str:
+        """Render an ``evaluate`` result as a bounded string for the model."""
+        if isinstance(value, str):
+            text = value
+        else:
+            try:
+                text = json.dumps(value, ensure_ascii=False, default=str)
+            except (TypeError, ValueError):
+                text = str(value)
+        if len(text) > _MAX_EVALUATE_CHARS:
+            text = text[:_MAX_EVALUATE_CHARS] + "...(truncated)"
+        return text
+
+    def _network_block(self, params: dict[str, Any]) -> ToolResult:
+        patterns = params.get("patterns", [])
+        if not isinstance(patterns, list):
+            raise ValueError("patterns must be a list of URL patterns")
+        non_strings = [p for p in patterns if not isinstance(p, str)]
+        if non_strings:
+            raise ValueError("patterns must be strings")
+        clean = [p for p in patterns if p]
+        self._block_patterns = list(clean)
+        for page in self._pages:
+            self._attach_routing(page)
+        if clean:
+            return ToolResult(output=f"blocking {len(clean)} pattern(s)")
+        return ToolResult(output="network blocking cleared")
 
     def _save_download(self, params: dict[str, Any]) -> ToolResult:
         """Stream a recorded download into the workspace under its filename.
