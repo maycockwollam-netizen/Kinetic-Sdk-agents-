@@ -152,11 +152,18 @@ python -m playwright install chromium
 
 Actions: `navigate`, `click`, `type`, `scroll`, `press`, `hover`,
 `select_option`, `back`, `forward`, `reload`, `get_text`, `wait`,
-`wait_for_navigation`, `screenshot`, `snapshot`, `wait_for_selector`,
-`get_console_logs`, `get_network_requests`, plus multi-tab management
+`wait_for_navigation`, `evaluate`, `network_block`, `screenshot`,
+`snapshot`, `wait_for_selector`, `get_console_logs`, `get_network_requests`,
+`get_storage_state`, `set_cookies`, plus multi-tab management
 (`new_tab`, `switch_tab`, `close_tab`, `list_tabs`),
 `get_downloads` and `save_download_to_workspace` (streams a recorded
 download into the workspace through its `resolve()` boundary).
+
+`evaluate` refuses JavaScript that touches cookies, local/session storage or
+the network (a coarse denylist — page content is untrusted). `network_block`
+aborts requests matching the given URL globs. `get_storage_state` /
+`set_cookies` round-trip cookies/session state in memory (the SDK never
+writes cookies to disk).
 
 Sandboxing: pass a `DockerWorkspace` (in `exec` mode) to the constructor and
 the tool attempts to launch the browser *inside that container* and connect

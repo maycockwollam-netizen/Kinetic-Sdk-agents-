@@ -30,6 +30,31 @@ class FakeKeyboard:
         self.pressed.append(key)
 
 
+class FakeContext:
+    def __init__(self):
+        self.state = {"cookies": [], "origins": []}
+        self.added_cookies = []
+
+    def storage_state(self):
+        return self.state
+
+    def add_cookies(self, cookies):
+        self.added_cookies += list(cookies)
+
+
+class FakeRoute:
+    def __init__(self, url):
+        self.request = type("Req", (), {"url": url})()
+        self.aborted = False
+        self.continued = False
+
+    def abort(self):
+        self.aborted = True
+
+    def continue_(self):
+        self.continued = True
+
+
 class FakePage:
     def __init__(self, url="about:blank", title="Tab"):
         self.url = url
@@ -39,9 +64,12 @@ class FakePage:
         self.mouse = FakeMouse()
         self.keyboard = FakeKeyboard()
         self.evaluated = []
+        self.eval_result = None
         self.go_backs = 0
         self.go_forwards = 0
         self.reloads = 0
+        self.context = FakeContext()
+        self.routes = []
 
     def is_closed(self):
         return self._closed
@@ -84,6 +112,10 @@ class FakePage:
 
     def evaluate(self, script):
         self.evaluated.append(script)
+        return self.eval_result
+
+    def route(self, pattern, handler):
+        self.routes.append((pattern, handler))
 
     def hover(self, selector):
         self.hovered = getattr(self, "hovered", []) + [selector]
@@ -869,3 +901,138 @@ def test_save_download_reports_save_as_failure(tmp_path: Path):
     result = tool.execute(action="save_download_to_workspace", name="report.pdf")
     assert result.is_error
     assert "failed to save download" in result.error
+# --- group C: evaluate, network_block, cookies --------------------------------
+
+def test_evaluate_allowed_and_stringify():
+    page = FakePage()
+    page.eval_result = {"title": "My Page", "items": [1, 2]}
+    tool = _page_tool(page)
+    result = tool.execute(action="evaluate", js="document.title")
+    assert not result.is_error
+    assert result.output == '{"title": "My Page", "items": [1, 2]}'
+    assert page.evaluated == ["document.title"]
+
+    page2 = FakePage()
+    page2.eval_result = "plain text"
+    tool2 = _page_tool(page2)
+    assert tool2.execute(action="evaluate", js="1+1").output == "plain text"
+
+
+def test_evaluate_blocks_dangerous_js():
+    tool = _page_tool(FakePage())
+    for bad_js in ("fetch('/api')", "document.cookie", "localStorage.getItem('x')",
+                   "new Function('return 1')", "eval('2')", "window.fetch('/x')"):
+        result = tool.execute(action="evaluate", js=bad_js)
+        assert result.is_error, bad_js
+        assert "evaluate blocked" in result.error
+
+
+def test_evaluate_requires_js():
+    tool = _page_tool(FakePage())
+    result = tool.execute(action="evaluate")
+    assert result.is_error
+    assert "js must be a non-empty string" in result.error
+
+
+def test_network_block_aborts_and_continues():
+    page = FakePage()
+    tool = _page_tool(page)
+    result = tool.execute(action="network_block", patterns=["*ads.example*", "*.gif"])
+    assert not result.is_error
+    assert result.output == "blocking 2 pattern(s)"
+    assert len(page.routes) == 1  # wired onto the existing page
+
+    handler = page.routes[0][1]
+    blocked_route = FakeRoute("https://ads.example.com/track.gif")
+    handler(blocked_route)
+    assert blocked_route.aborted and not blocked_route.continued
+
+    ok_route = FakeRoute("https://example.com/app.js")
+    handler(ok_route)
+    assert ok_route.continued and not ok_route.aborted
+
+
+def test_network_block_routes_attached_to_new_pages():
+    tool = _page_tool(FakePage())
+    assert tool.execute(action="network_block", patterns=["*tracking*"]).output == "blocking 1 pattern(s)"
+    fresh = FakePage()
+    tool._attach_handlers(fresh)  # a page created after blocking is also routed
+    assert len(fresh.routes) == 1
+    blocked = FakeRoute("https://x/tracking?1")
+    fresh.routes[0][1](blocked)
+    assert blocked.aborted
+
+
+def test_network_block_clear():
+    page = FakePage()
+    tool = _page_tool(page)
+    tool.execute(action="network_block", patterns=["*ads*"])
+    result = tool.execute(action="network_block", patterns=[])
+    assert result.output == "network blocking cleared"
+    assert tool._block_patterns == []
+    fresh = FakePage()
+    tool._attach_handlers(fresh)
+    assert fresh.routes == []  # no longer routng once cleared
+
+
+def test_network_block_validates():
+    tool = _page_tool(FakePage())
+    assert tool.execute(action="network_block", patterns="*ads*").is_error
+    bad = tool.execute(action="network_block", patterns=["*ads*", 5])
+    assert bad.is_error
+    assert "patterns must be strings" in bad.error
+
+
+def test_storage_state_and_set_cookies():
+    page = FakePage()
+    page.context.state = {"cookies": [{"name": "sid", "value": "abc"}], "origins": []}
+    tool = _page_tool(page)
+    got = tool.execute(action="get_storage_state").output
+    assert got["cookies"][0]["name"] == "sid"
+
+    cookie = {"name": "theme", "value": "dark", "domain": "example.com"}
+    result = tool.execute(action="set_cookies", cookies=[cookie])
+    assert not result.is_error
+    assert result.output == "set 1 cookie(s)"
+    assert page.context.added_cookies == [cookie]
+    assert tool.execute(action="set_cookies", cookies=[]).is_error
+def test_evaluate_truncates_oversized_result():
+    page = FakePage()
+    page.eval_result = "x" * 150_000
+    tool = _page_tool(page)
+    out = tool.execute(action="evaluate", js="document.body.innerText").output
+    assert out.endswith("...(truncated)")
+    assert len(out) == 100_000 + len("...(truncated)")
+
+
+def test_route_handler_tolerates_missing_url():
+    class RequestNoUrl:
+        @property
+        def url(self):
+            raise AttributeError("no url")
+
+    class RouteNoUrl:
+        def __init__(self):
+            self.request = RequestNoUrl()
+            self.aborted = False
+            self.continued = False
+
+        def abort(self):
+            self.aborted = True
+
+        def continue_(self):
+            self.continued = True
+
+    tool = _page_tool(FakePage())
+    tool._block_patterns = ["*ads*"]
+    route = RouteNoUrl()
+    tool._route_handler(route)
+    # url access failed -> treated as "" which matches no pattern -> continue
+    assert route.continued and not route.aborted
+
+
+def test_attach_routing_skips_when_no_block_patterns():
+    page = FakePage()
+    tool = _page_tool(page)
+    tool._attach_routing(page)  # _block_patterns is empty -> no route registered
+    assert page.routes == []
