@@ -41,6 +41,12 @@ _DEFAULT_SNAPSHOT_CHARS = 8_000
 #: because the tree is the semantic view agents actually act on).
 _DEFAULT_AXTREE_CHARS = 30_000
 
+#: Default number of self-healing retries for interactive actions.
+_DEFAULT_RETRIES = 3
+
+#: Backoff (ms) between retries, indexed by attempt number.
+_RETRY_BACKOFF_MS = (300, 700, 1_200, 2_000, 3_000)
+
 
 class BrowserTool(Tool):
     """Control headless Playwright pages through a compact action schema.
@@ -96,6 +102,8 @@ class BrowserTool(Tool):
                        "description": "Scroll step in CSS pixels for up/down (default 500)."},
             "index": {"type": "integer", "minimum": 0},
             "timeout": {"type": "number", "minimum": 0},
+            "retries": {"type": "integer", "minimum": 0, "maximum": 10,
+                        "description": "Self-healing retries for interactive actions (click/type/hover/select_option), default 3."},
             "max_chars": {"type": "integer", "minimum": 0, "description": "Optional cap on returned text (snapshot body / accessibility tree)."},
         },
         "required": ["action"],
@@ -358,15 +366,18 @@ class BrowserTool(Tool):
             page.goto(url)
             return ToolResult(output=f"navigated to {url}")
         if action == "click":
-            page.click(self._required_string(params, "selector"), timeout=self._timeout(params))
-            return ToolResult(output="click completed")
-        if action == "type":
-            page.fill(
-                self._required_string(params, "selector"),
-                self._required_string(params, "text"),
-                timeout=self._timeout(params),
+            selector = self._required_string(params, "selector")
+            retries = self._interact_with_retry(
+                page, lambda: page.click(selector, timeout=self._timeout(params)), params
             )
-            return ToolResult(output="text entered")
+            return ToolResult(output=f"click completed{self._retry_suffix(retries)}")
+        if action == "type":
+            selector = self._required_string(params, "selector")
+            text = self._required_string(params, "text")
+            retries = self._interact_with_retry(
+                page, lambda: page.fill(selector, text, timeout=self._timeout(params)), params
+            )
+            return ToolResult(output=f"text entered{self._retry_suffix(retries)}")
         if action == "screenshot":
             image = page.screenshot(type="png")
             return ToolResult(
@@ -407,14 +418,16 @@ class BrowserTool(Tool):
             page.keyboard.press(key)
             return ToolResult(output=f"pressed {key}")
         if action == "hover":
-            page.hover(self._required_string(params, "selector"))
-            return ToolResult(output="hovered")
+            selector = self._required_string(params, "selector")
+            retries = self._interact_with_retry(page, lambda: page.hover(selector), params)
+            return ToolResult(output=f"hovered{self._retry_suffix(retries)}")
         if action == "select_option":
-            page.select_option(
-                self._required_string(params, "selector"),
-                self._required_string(params, "value"),
+            selector = self._required_string(params, "selector")
+            value = self._required_string(params, "value")
+            retries = self._interact_with_retry(
+                page, lambda: page.select_option(selector, value), params
             )
-            return ToolResult(output="option selected")
+            return ToolResult(output=f"option selected{self._retry_suffix(retries)}")
         if action == "wait":
             ms = params.get("ms")
             if not isinstance(ms, int) or isinstance(ms, bool) or ms <= 0:
@@ -631,6 +644,52 @@ class BrowserTool(Tool):
         if not isinstance(value, str) or not value:
             raise ValueError(f"{name} must be a non-empty string")
         return value
+
+    def _interact_with_retry(
+        self, page: Any, callback: Any, params: dict[str, Any]
+    ) -> int:
+        """Run *callback* (an interactive page action) with self-healing retries.
+
+        Retries keep the same selector and just re-*wait* with a growing
+        backoff, so single-page-app renders and transient stalls heal without
+        ever guessing a different element (which could click the wrong thing).
+        Only selector-not-found/timeout-style failures are retried — strict
+        violations and input errors re-raise immediately. Returns the number
+        of retries actually used.
+        """
+        retries = self._retries(params)
+        for attempt in range(retries + 1):
+            if attempt:
+                ms = _RETRY_BACKOFF_MS[min(attempt, len(_RETRY_BACKOFF_MS) - 1)]
+                page.wait_for_timeout(ms)
+            try:
+                callback()
+                return attempt
+            except Exception as exc:
+                if attempt == retries or not BrowserTool._is_retryable(exc):
+                    raise
+        return retries
+
+    @staticmethod
+    def _retries(params: dict[str, Any]) -> int:
+        value = params.get("retries", _DEFAULT_RETRIES)
+        if not isinstance(value, int) or isinstance(value, bool) or value < 0 or value > 10:
+            raise ValueError("retries must be an integer between 0 and 10")
+        return value
+
+    @staticmethod
+    def _is_retryable(exc: BaseException) -> bool:
+        """True when an interactive failure is a transient selector/timeout."""
+        message = str(exc).lower()
+        return (
+            "timeout" in message
+            or "waiting for" in message
+            or "element is not" in message
+        )
+
+    @staticmethod
+    def _retry_suffix(retries: int) -> str:
+        return "" if retries == 0 else f" (after {retries} retries)"
 
     @staticmethod
     def _timeout(params: dict[str, Any]) -> float | None:

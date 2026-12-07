@@ -166,6 +166,12 @@ aborts requests matching the given URL globs. `get_storage_state` /
 `set_cookies` round-trip cookies/session state in memory (the SDK never
 writes cookies to disk).
 
+Interactive actions (`click`, `type`, `hover`, `select_option`) are
+**self-healing**: on a transient timeout/selector-not-found they re-wait with
+a growing backoff (default 3 retries, tunable via `retries`), keeping the
+same selector — never guessing a different element. Non-retryable failures
+(strict-locator violations, input errors) surface immediately.
+
 Sandboxing: pass a `DockerWorkspace` (in `exec` mode) to the constructor and
 the tool attempts to launch the browser *inside that container* and connect
 over CDP, so navigation runs in the sandbox. If the container lacks Chromium
