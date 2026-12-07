@@ -155,7 +155,9 @@ Actions: `navigate`, `click`, `type`, `scroll`, `press`, `hover`,
 `wait_for_navigation`, `evaluate`, `network_block`, `screenshot`,
 `snapshot`, `get_accessibility_tree`, `wait_for_selector`,
 `get_console_logs`, `get_network_requests`, `export_har`, `get_storage_state`,
-`set_cookies`, plus multi-tab management
+`set_cookies`, `persist_session`, `load_session` (encrypted session
+persistence via the optional `[crypto]` extra — Fernet, key from a secret
+registry, never written in plaintext), plus multi-tab management
 (`new_tab`, `switch_tab`, `close_tab`, `list_tabs`),
 `get_downloads` and `save_download_to_workspace` (streams a recorded
 download into the workspace through its `resolve()` boundary).

@@ -28,6 +28,7 @@ memory = [
 tokens = ["tiktoken>=0.7"]
 ui = ["rich>=13.0", "textual>=0.60"]
 browser = ["playwright>=1.40"]
+crypto = ["cryptography>=42"]
 otel = ["opentelemetry-sdk>=1.25"]
 codemap = [
     "tree-sitter>=0.24",

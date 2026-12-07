@@ -13,6 +13,7 @@ from datetime import datetime, timezone
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
+from kinetic_sdk.secret.value import SecretValue
 from kinetic_sdk.tool.base import Tool, ToolResult
 from kinetic_sdk.workspace.base import WorkspaceBase, WorkspaceError
 
@@ -84,7 +85,7 @@ class BrowserTool(Tool):
                 "get_text", "press", "hover", "select_option", "wait",
                 "wait_for_navigation", "save_download_to_workspace",
                 "evaluate", "network_block", "get_storage_state", "set_cookies",
-                "get_accessibility_tree", "export_har",
+                "get_accessibility_tree", "export_har", "persist_session", "load_session",
             ]},
             "url": {"type": "string"},
             "selector": {"type": "string"},
@@ -111,8 +112,16 @@ class BrowserTool(Tool):
         "required": ["action"],
     }
 
-    def __init__(self, workspace: WorkspaceBase | None = None) -> None:
+    def __init__(
+        self,
+        workspace: WorkspaceBase | None = None,
+        *,
+        encryption_key: SecretValue | str | bytes | None = None,
+    ) -> None:
         self.workspace = workspace
+        #: Fernet key for ``persist_session`` / ``load_session``. The caller
+        #: sources it from a secret registry; the SDK never stores it to disk.
+        self._encryption_key = encryption_key
         self._playwright: Any = None
         self._browser: Any = None
         self._pages: list[Any] = []
@@ -555,6 +564,10 @@ class BrowserTool(Tool):
                 raise ValueError("cookies must be a non-empty list of cookie objects")
             page.context.add_cookies(cookies)
             return ToolResult(output=f"set {len(cookies)} cookie(s)")
+        if action == "persist_session":
+            return self._persist_session(page, params)
+        if action == "load_session":
+            return self._load_session(page, params)
         return ToolResult(error=f"unsupported browser action: {action!r}")
 
     def _evaluate(self, page: Any, params: dict[str, Any]) -> ToolResult:
@@ -627,6 +640,63 @@ class BrowserTool(Tool):
         except Exception as exc:
             return ToolResult(error=f"failed to save download: {exc}")
         return ToolResult(output=f"saved download to {name}")
+
+    def _fernet(self) -> Any:
+        """A Fernet encryptor from the configured key (lazy, optional dep)."""
+        try:
+            from cryptography.fernet import Fernet
+        except ImportError as exc:  # pragma: no cover - environment dependent
+            raise ValueError(
+                "session encryption requires the [crypto] extra (cryptography)"
+            ) from exc
+        key = self._encryption_key
+        if key is None:
+            raise ValueError(
+                "no encryption key configured; pass encryption_key= to BrowserTool"
+            )
+        if isinstance(key, SecretValue):
+            key = key.reveal()
+        if isinstance(key, str):
+            key = key.encode()
+        return Fernet(key)
+
+    def _persist_session(self, page: Any, params: dict[str, Any]) -> ToolResult:
+        """Encrypt the page's storage state and write it into the workspace."""
+        name = self._required_string(params, "name")
+        if self.workspace is None:
+            return ToolResult(error="no workspace configured; cannot persist a session")
+        state = page.context.storage_state()
+        try:
+            payload = json.dumps(state, ensure_ascii=False, default=str).encode("utf-8")
+            token = self._fernet().encrypt(payload).decode("ascii")
+        except (TypeError, ValueError, RuntimeError) as exc:
+            return ToolResult(error=f"failed to encrypt session: {exc}")
+        try:
+            self.workspace.write_text(name, token)
+        except WorkspaceError as exc:
+            return ToolResult(error=f"failed to write session file: {exc}")
+        return ToolResult(output=f"encrypted session saved to {name}")
+
+    def _load_session(self, page: Any, params: dict[str, Any]) -> ToolResult:
+        """Read, decrypt and restore a persisted session into the page context."""
+        name = self._required_string(params, "name")
+        if self.workspace is None:
+            return ToolResult(error="no workspace configured; cannot load a session")
+        try:
+            token = self.workspace.read_text(name)
+        except WorkspaceError as exc:
+            return ToolResult(error=f"failed to read session file: {exc}")
+        try:
+            payload = self._fernet().decrypt(token.encode("ascii")).decode("utf-8")
+            state = json.loads(payload)
+        except Exception as exc:
+            return ToolResult(error=f"failed to decrypt session: {exc}")
+        cookies = state.get("cookies", []) if isinstance(state, dict) else []
+        if not isinstance(cookies, list):
+            cookies = []
+        if cookies:
+            page.context.add_cookies(cookies)
+        return ToolResult(output=f"restored {len(cookies)} cookie(s) from {name}")
 
     def _scroll(self, page: Any, params: dict[str, Any]) -> ToolResult:
         direction = params.get("direction", "down")

@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from kinetic_sdk.browser import BrowserTool
+from kinetic_sdk.secret import SecretValue
 from kinetic_sdk.workspace.base import CommandResult, WorkspaceBase
 from kinetic_sdk.workspace.docker_workspace import DockerWorkspace
 from kinetic_sdk.workspace.manager import LocalWorkspace
@@ -1260,3 +1261,100 @@ def test_har_captures_post_data():
     tool._record_response(Resp(req))
     entry = tool.execute(action="export_har").output["log"]["entries"][0]
     assert entry["request"]["postData"] == {"text": '{"a": 1}'}
+
+
+# --- session encrypt persist ---------------------------------------------------
+
+def _session_tool(tmp_path, key, state=None):
+    page = FakePage()
+    if state is not None:
+        page.context.state = state
+    tool = BrowserTool(workspace=LocalWorkspace(str(tmp_path)), encryption_key=key)
+    tool._playwright = FakePlaywright(FakeBrowser)
+    tool._browser = FakeBrowser()
+    tool._pages = [page]
+    tool._active_index = 0
+    return tool, page
+
+
+def test_session_persist_and_load_roundtrip(tmp_path):
+    pytest.importorskip("cryptography")
+    from cryptography.fernet import Fernet
+
+    key = Fernet.generate_key()
+    state = {
+        "cookies": [{"name": "sid", "value": "secret", "domain": "example.com"}],
+        "origins": [],
+    }
+    tool, page = _session_tool(tmp_path, key, state)
+    assert not tool.execute(action="persist_session", name="session.bin").is_error
+    saved = (tmp_path / "session.bin").read_text(encoding="utf-8")
+    assert "secret" not in saved and "sid" not in saved  # encrypted, no plaintext
+
+    tool2, page2 = _session_tool(tmp_path, key)
+    result = tool2.execute(action="load_session", name="session.bin")
+    assert not result.is_error
+    assert result.output == "restored 1 cookie(s) from session.bin"
+    assert page2.context.added_cookies[0]["value"] == "secret"
+
+
+def test_session_load_with_wrong_key_fails(tmp_path):
+    pytest.importorskip("cryptography")
+    from cryptography.fernet import Fernet
+
+    key_a = Fernet.generate_key()
+    key_b = Fernet.generate_key()
+    tool, _ = _session_tool(tmp_path, key_a, {"cookies": [], "origins": []})
+    assert not tool.execute(action="persist_session", name="s.bin").is_error
+
+    tool2, _ = _session_tool(tmp_path, key_b)
+    r = tool2.execute(action="load_session", name="s.bin")
+    assert r.is_error
+    assert "failed to decrypt" in r.error
+
+
+def test_session_without_configured_key_fails(tmp_path):
+    pytest.importorskip("cryptography")
+    page = FakePage()
+    page.context.state = {"cookies": [], "origins": []}
+    tool = BrowserTool(workspace=LocalWorkspace(str(tmp_path)))
+    tool._playwright = FakePlaywright(FakeBrowser)
+    tool._browser = FakeBrowser()
+    tool._pages = [page]
+    tool._active_index = 0
+    r = tool.execute(action="persist_session", name="s.bin")
+    assert r.is_error
+    assert "no encryption key" in r.error
+
+
+def test_session_without_workspace_fails():
+    pytest.importorskip("cryptography")
+    from cryptography.fernet import Fernet
+
+    tool = BrowserTool(encryption_key=Fernet.generate_key())
+    tool._playwright = FakePlaywright(FakeBrowser)
+    tool._browser = FakeBrowser()
+    tool._pages = [FakePage()]
+    tool._active_index = 0
+    r = tool.execute(action="persist_session", name="s.bin")
+    assert r.is_error
+    assert "no workspace" in r.error
+
+
+def test_session_accepts_secret_value_key(tmp_path):
+    pytest.importorskip("cryptography")
+    from cryptography.fernet import Fernet
+
+    page = FakePage()
+    page.context.state = {"cookies": [], "origins": []}
+    tool = BrowserTool(
+        workspace=LocalWorkspace(str(tmp_path)),
+        encryption_key=SecretValue(Fernet.generate_key().decode()),
+    )
+    tool._playwright = FakePlaywright(FakeBrowser)
+    tool._browser = FakeBrowser()
+    tool._pages = [page]
+    tool._active_index = 0
+    r = tool.execute(action="persist_session", name="s.bin")
+    assert not r.is_error
+    assert (tmp_path / "s.bin").exists()
