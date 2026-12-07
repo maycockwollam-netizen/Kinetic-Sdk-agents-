@@ -17,6 +17,15 @@ from kinetic_sdk.workspace.manager import LocalWorkspace
 
 # --- fake Playwright objects (no real Chromium needed) ----------------------
 
+class _FakeLocator:
+    def __init__(self, page):
+        self._page = page
+
+    def screenshot(self, **kwargs):
+        self._page.locator_screenshot = kwargs
+        return b"LOC-PNG" if kwargs.get("type") != "jpeg" else b"LOC-JPEG"
+
+
 class FakeMouse:
     def __init__(self):
         self.wheels = []
@@ -88,6 +97,9 @@ class FakePage:
         self.routes = []
         self.accessibility = FakeAccessibility({"role": "textbox", "name": "Search"})
         self.clicked_selectors = []
+        self.screenshot_kwargs = []
+        self.locators = []
+        self.locator_screenshot = None
 
     def is_closed(self):
         return self._closed
@@ -107,8 +119,13 @@ class FakePage:
     def fill(self, selector, text, timeout=None):
         pass
 
-    def screenshot(self, type="png"):
-        return b"PNG-BYTES"
+    def screenshot(self, **kwargs):
+        self.screenshot_kwargs.append(kwargs)
+        return b"PNG-BYTES" if kwargs.get("type") != "jpeg" else b"JPEG-BYTES"
+
+    def locator(self, selector):
+        self.locators.append(selector)
+        return _FakeLocator(self)
 
     def wait_for_selector(self, selector, timeout=None):
         pass
@@ -1394,7 +1411,7 @@ def test_describe_page_sends_screenshot_to_vision_llm():
     assert blocks[0] == {"type": "text", "text": "What is on this page?"}
     image = blocks[1]
     assert image["type"] == "image"
-    assert image["source"]["media_type"] == "image/png"
+    assert image["source"]["media_type"] == "image/jpeg"  # JPEG default (cheaper)
     assert image["source"]["data"]  # base64 encoded screenshot
     assert "visual observer" in seen["system"]
 
@@ -1493,3 +1510,88 @@ def test_visual_verify_gives_up_after_retries():
     assert result.is_error
     assert "not verified after 2 retries" in result.error
     assert len(tool._vision_llm.calls) == 3  # initial + 2 retries
+# --- vision optimisation: clip/selector/JPEG, JSON, before/after ---------------
+
+def _describe_via(page, past_responses=None, **execute_params):
+    """Run describe_page and expose what the vision model received."""
+    seen = []
+    responses = past_responses or ["ok"]
+
+    def vision(messages, tools, system):
+        seen.append({"messages": messages, "system": system})
+        idx = len(seen) - 1
+        return LLMResponse(content=responses[min(idx, len(responses) - 1)])
+
+    tool = _vision_tool(page, MockLLMClient([vision]))
+    result = tool.execute(action="describe_page", task="t", **execute_params)
+    return result, seen
+
+
+def test_describe_default_capture_is_jpeg_full_page():
+    page = FakePage()
+    result, seen = _describe_via(page, ["ok"])
+    assert not result.is_error
+    assert page.screenshot_kwargs == [{"type": "jpeg", "quality": 70}]
+    blocks = seen[0]["messages"][0]["content"]
+    assert blocks[1]["source"]["media_type"] == "image/jpeg"
+
+
+def test_describe_with_selector_zooms_on_element():
+    page = FakePage()
+    _describe_via(page, ["ok"], selector="#submit")
+    assert page.locators == ["#submit"]
+    assert page.locator_screenshot == {"type": "jpeg", "quality": 70}
+
+
+def test_describe_with_clip_and_jpeg_false():
+    page = FakePage()
+    _describe_via(page, ["ok"], clip={"x": 0, "y": 0, "width": 200, "height": 100}, jpeg=False)
+    assert page.screenshot_kwargs == [
+        {"clip": {"x": 0, "y": 0, "width": 200, "height": 100}}
+    ]  # playright defaults to PNG when type omitted
+    # jpeg=True + clip adds type + quality
+    page2 = FakePage()
+    _describe_via(page2, ["ok"], clip={"x": 0, "y": 0, "width": 50, "height": 50})
+    assert page2.screenshot_kwargs[0]["clip"] == {"x": 0, "y": 0, "width": 50, "height": 50}
+    assert page2.screenshot_kwargs[0]["type"] == "jpeg"
+
+
+def test_describe_with_reference_sends_before_and_after():
+    import base64 as _b64
+
+    ref = _b64.b64encode(b"OLD-FRAME").decode()
+    result, seen = _describe_via(FakePage(), ["ok"], reference_image=ref)
+    assert not result.is_error
+    blocks = seen[0]["messages"][0]["content"]
+    assert sum(1 for b in blocks if b.get("type") == "image") == 2  # after + before
+    assert b"OLD-FRAME" in _b64.b64decode(blocks[2]["source"]["data"])
+
+
+def test_describe_json_returns_parsed_value():
+    result, _ = _describe_via(FakePage(), ['{"status":"ok","buttons":5}'], json=True)
+    assert not result.is_error
+    assert result.output == {"status": "ok", "buttons": 5}
+
+
+def test_describe_json_invalid_returns_error():
+    page = FakePage()
+    result, _ = _describe_via(page, ["this is not json"], json=True)
+    assert result.is_error
+    assert "invalid JSON" in result.error
+
+
+def test_describe_json_validated_against_schema():
+    schema = {"type": "object", "properties": {"status": {"type": "string"}},
+              "required": ["status"], "additionalProperties": False}
+    page = FakePage()
+    result, _ = _describe_via(page, ['{"status":"ok"}'], schema=schema)
+    assert not result.is_error
+    assert result.output == {"status": "ok"}
+    bad, _ = _describe_via(FakePage(), ['{"status": 123}'], schema=schema)
+    assert bad.is_error and "invalid JSON" in bad.error
+
+
+def test_describe_quality_validation():
+    result, _ = _describe_via(FakePage(), ["ok"], quality=0)
+    assert result.is_error
+    assert "quality" in result.error

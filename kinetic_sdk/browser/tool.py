@@ -17,6 +17,7 @@ from kinetic_sdk.conversation.state import ConversationState
 from kinetic_sdk.llm.client import LLMClient, Message
 from kinetic_sdk.secret.value import SecretValue
 from kinetic_sdk.tool.base import Tool, ToolResult
+from kinetic_sdk.tool.validation import validate_value
 from kinetic_sdk.workspace.base import WorkspaceBase, WorkspaceError
 
 # CDP port used when launching the browser inside a ``DockerWorkspace``.
@@ -63,6 +64,9 @@ _VISION_VERIFY_SYSTEM = (
 
 #: Cap on annotated elements so a big page cannot flood the model/context.
 _SOM_MAX_TARGETS = 300
+
+#: Default JPEG quality for vision screenshots (PNG is large; JPEG cuts tokens).
+_DEFAULT_JPEG_QUALITY = 70
 
 #: Self-signed script used by ``annotate_som``: numbers interactive elements
 #: with an overlay label and tags each element with ``data-md-click-index`` so
@@ -157,9 +161,15 @@ class BrowserTool(Tool):
                 "visual_verify",
             ]},
             "url": {"type": "string"},
-            "selector": {"type": "string"},
             "text": {"type": "string"},
             "task": {"type": "string", "description": "Natural-language question for describe_page / visual_verify to answer from the screenshot."},
+            "selector": {"type": "string", "description": "Capture only this element (zoom) instead of the full page."},
+            "clip": {"type": "object", "description": "Capture a sub-region: {'x': int, 'y': int, 'width': int, 'height': int}."},
+            "jpeg": {"type": "boolean", "description": "Encode the screenshot as JPEG instead of PNG (default true for vision actions, saves tokens)."},
+            "quality": {"type": "integer", "minimum": 1, "maximum": 100, "description": "JPEG quality 1-100 (default 70)."},
+            "reference_image": {"type": "string", "description": "Base64 of an earlier screenshot to compare against (multi-image before/after)."},
+            "json": {"type": "boolean", "description": "Force the vision model to answer with a single JSON value."},
+            "schema": {"type": "object", "description": "JSON Schema the parsed answer must satisfy (used with json=true)."},
             "x": {"type": "integer", "minimum": 0, "description": "Pixel x-coordinate for click_at."},
             "y": {"type": "integer", "minimum": 0, "description": "Pixel y-coordinate for click_at."},
             "value": {"type": "string", "description": "Option value to select for select_option."},
@@ -788,13 +798,122 @@ class BrowserTool(Tool):
         return ToolResult(output=f"restored {len(cookies)} cookie(s) from {name}")
 
     @staticmethod
-    def _vision_message(text: str, image_bytes: bytes) -> list[Message]:
-        """A multimodal user turn (text + base64 image) for the vision model."""
+    def _vision_message(text: str, images: list[tuple[bytes, str]]) -> list[Message]:
+        """A multimodal user turn (text + one or more base64 images).
+
+        ``images`` is a list of ``(image_bytes, media_type)``; the first is the
+        "primary" screenshot and the rest are extra blocks (e.g. a before/after
+        reference) so a model can compare screenshots in a single turn.
+        """
         state = ConversationState()
+        first_bytes, first_media = images[0]
+        extras = [
+            {
+                "type": "image",
+                "source": {
+                    "type": "base64",
+                    "media_type": media,
+                    "data": base64.b64encode(image_bytes).decode("ascii"),
+                },
+            }
+            for image_bytes, media in images[1:]
+        ]
         state.add_user_message_with_image(
-            text, base64.b64encode(image_bytes).decode("ascii"), "image/png"
+            text,
+            base64.b64encode(first_bytes).decode("ascii"),
+            first_media,
+            extra_images=extras or None,
         )
         return state.messages
+
+    def _capture(self, page: Any, params: dict[str, Any]) -> tuple[bytes, str]:
+        """Screenshot with JPEG + clip/selector optimisation.
+
+        Returns ``(image_bytes, media_type)``. Defaults to JPEG (far cheaper
+        than PNG for token costs) unless ``jpeg=False``. Pass ``selector`` to
+        zoom on one element, or ``clip`` ({x,y,width,height}) for a region.
+        """
+        use_jpeg = bool(params.get("jpeg", True))
+        quality = params.get("quality", _DEFAULT_JPEG_QUALITY)
+        if (
+            not isinstance(quality, int)
+            or isinstance(quality, bool)
+            or not (0 < quality <= 100)
+        ):
+            raise ValueError("quality must be an integer between 1 and 100")
+        selector = params.get("selector")
+        clip = params.get("clip")
+        try:
+            if isinstance(selector, str) and selector:
+                if use_jpeg:
+                    return (
+                        page.locator(selector).screenshot(type="jpeg", quality=quality),
+                        "image/jpeg",
+                    )
+                return page.locator(selector).screenshot(), "image/png"
+            if isinstance(clip, dict) and clip:
+                if use_jpeg:
+                    return (
+                        page.screenshot(clip=clip, type="jpeg", quality=quality),
+                        "image/jpeg",
+                    )
+                return page.screenshot(clip=clip), "image/png"
+            if use_jpeg:
+                return page.screenshot(type="jpeg", quality=quality), "image/jpeg"
+        except Exception as exc:
+            raise ValueError(f"screenshot failed: {exc}") from exc
+        return page.screenshot(type="png"), "image/png"
+
+    def _vision_screenshots(
+        self, page: Any, params: dict[str, Any]
+    ) -> list[tuple[bytes, str]]:
+        """The capture(s) for a vision turn, plus an optional before/after pair."""
+        images = [self._capture(page, params)]
+        ref = params.get("reference_image")
+        if isinstance(ref, str) and ref:
+            images.append((self._decode_image(ref), "image/png"))
+        return images
+
+    @staticmethod
+    def _decode_image(value: str) -> bytes:
+        """Base64 (or data-URI) string -> raw bytes."""
+        if value.startswith("data:"):
+            value = value.split(",", 1)[1]
+        return base64.b64decode(value)
+
+    @staticmethod
+    def _json_prompt(task: str, schema: dict[str, Any] | None) -> str:
+        if schema is None:
+            return task + (
+                "\n\nReturn ONLY a valid JSON value, with no prose and no "
+                "markdown code fences."
+            )
+        return (
+            task
+            + "\n\nReturn ONLY valid JSON matching exactly this JSON Schema:\n"
+            + json.dumps(schema, ensure_ascii=False)
+            + "\n\nNo prose, no markdown code fences."
+        )
+
+    @staticmethod
+    def _parse_json_content(
+        content: str, schema: dict[str, Any] | None
+    ) -> tuple[Any, str | None]:
+        """Parse a JSON model answer (stripping markdown fences) and validate."""
+        text = content.strip()
+        if text.startswith("```"):
+            text = text.strip("`")
+            if text[:4].lower() == "json":
+                text = text[4:].strip()
+        try:
+            value = json.loads(text)
+        except json.JSONDecodeError as exc:
+            return None, str(exc)
+        if schema is not None:
+            errors = validate_value(schema, value)
+            if errors:
+                return None, "; ".join(errors[:4])
+        return value, None
 
     def _describe_page(self, page: Any, params: dict[str, Any]) -> ToolResult:
         """Ask the configured vision model to read a screenshot and answer *task*."""
@@ -803,17 +922,26 @@ class BrowserTool(Tool):
             return ToolResult(
                 error="no vision_llm configured; pass vision_llm= to BrowserTool"
             )
-        try:
-            image = page.screenshot(type="png")
-        except Exception as exc:
-            return ToolResult(error=f"failed to capture screenshot: {exc}")
+        schema = params.get("schema")
+        schema = schema if isinstance(schema, dict) else None
+        use_json = bool(params.get("json")) or schema is not None
+        prompt = self._json_prompt(task, schema) if use_json else task
         try:
             response = self._vision_llm.chat(
-                self._vision_message(task, image), system=_VISION_SYSTEM
+                self._vision_message(prompt, self._vision_screenshots(page, params)),
+                system=_VISION_SYSTEM,
             )
+        except ValueError as exc:
+            return ToolResult(error=str(exc))
         except Exception as exc:
             return ToolResult(error=f"vision model failed: {exc}")
-        return ToolResult(output=response.content or "(model returned no description)")
+        content = response.content or ""
+        if use_json:
+            parsed, err = self._parse_json_content(content, schema)
+            if err:
+                return ToolResult(error=f"vision returned invalid JSON: {err}")
+            return ToolResult(output=parsed)
+        return ToolResult(output=content or "(model returned no description)")
 
     def _annotate_som(self, page: Any, params: dict[str, Any]) -> ToolResult:
         """Number interactive elements with an overlay so vision can click exactly."""
@@ -829,13 +957,14 @@ class BrowserTool(Tool):
             if isinstance(t, dict) and isinstance(t.get("index"), int)
         }
         try:
-            image = page.screenshot(type="png")
-        except Exception as exc:
-            return ToolResult(error=f"failed to capture screenshot: {exc}")
+            image, media = self._capture(page, params)
+        except ValueError as exc:
+            return ToolResult(error=str(exc))
         return ToolResult(
             output=[self._som_targets[i] for i in sorted(self._som_targets)],
             metadata={
                 "image_base64": base64.b64encode(image).decode("ascii"),
+                "media_type": media,
                 "count": len(self._som_targets),
             },
         )
@@ -870,25 +999,32 @@ class BrowserTool(Tool):
                 error="no vision_llm configured; pass vision_llm= to BrowserTool"
             )
         retries = self._retries(params)
+        schema = params.get("schema")
+        schema = schema if isinstance(schema, dict) else None
+        use_json = bool(params.get("json")) or schema is not None
+        prompt = self._json_prompt(task, schema) if use_json else task
         last = ""
         for attempt in range(retries + 1):
             if attempt:
                 ms = _RETRY_BACKOFF_MS[min(attempt, len(_RETRY_BACKOFF_MS) - 1)]
                 page.wait_for_timeout(ms)
             try:
-                image = page.screenshot(type="png")
-            except Exception as exc:
-                return ToolResult(error=f"failed to capture screenshot: {exc}")
-            try:
                 response = self._vision_llm.chat(
                     self._vision_message(
-                        f"Answer YES or NO, then a one-line note.\n{task}", image
+                        prompt, self._vision_screenshots(page, params)
                     ),
                     system=_VISION_VERIFY_SYSTEM,
                 )
+            except ValueError as exc:
+                return ToolResult(error=str(exc))
             except Exception as exc:
                 return ToolResult(error=f"vision model failed: {exc}")
             last = response.content or ""
+            if use_json:
+                parsed, err = self._parse_json_content(last, schema)
+                if err:
+                    return ToolResult(error=f"vision returned invalid JSON: {err}")
+                return ToolResult(output=parsed)
             if last.strip().upper().startswith("YES"):
                 return ToolResult(output=f"verified{self._retry_suffix(attempt)}")
         return ToolResult(error=f"not verified after {retries} retries: {last}")
