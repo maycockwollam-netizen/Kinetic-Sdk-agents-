@@ -9,7 +9,9 @@ import os
 import re
 import time
 import weakref
+from datetime import datetime, timezone
 from typing import Any
+from urllib.parse import parse_qs, urlparse
 
 from kinetic_sdk.tool.base import Tool, ToolResult
 from kinetic_sdk.workspace.base import WorkspaceBase, WorkspaceError
@@ -82,7 +84,7 @@ class BrowserTool(Tool):
                 "get_text", "press", "hover", "select_option", "wait",
                 "wait_for_navigation", "save_download_to_workspace",
                 "evaluate", "network_block", "get_storage_state", "set_cookies",
-                "get_accessibility_tree",
+                "get_accessibility_tree", "export_har",
             ]},
             "url": {"type": "string"},
             "selector": {"type": "string"},
@@ -121,6 +123,9 @@ class BrowserTool(Tool):
         # (not ``id()``) means aborted requests never leak and a GC-recycled
         # ``id()`` can never be attributed to a different request.
         self._request_started: "weakref.WeakKeyDictionary[Any, float]" = weakref.WeakKeyDictionary()
+        self._request_started_wall: "weakref.WeakKeyDictionary[Any, float]" = weakref.WeakKeyDictionary()
+        #: Raw per-request data accumulated for the ``export_har`` action.
+        self._har_raw: list[dict[str, Any]] = []
         self._downloads: list[dict[str, str]] = []
         #: Parallel to ``_downloads``: the Playwright download objects, held so
         #: ``save_download_to_workspace`` can stream them into the workspace.
@@ -309,14 +314,113 @@ class BrowserTool(Tool):
 
     def _record_request_start(self, request: Any) -> None:
         self._request_started[request] = time.monotonic()
+        self._request_started_wall[request] = time.time()
 
     def _record_response(self, response: Any) -> None:
         request = response.request
-        started = self._request_started.pop(request, time.monotonic())
+        started = self._request_started.pop(request, None)
+        if started is None:
+            started = time.monotonic()
+            started_wall = time.time()
+        else:
+            started_wall = self._request_started_wall.pop(request, time.time())
+        duration = round(time.monotonic() - started, 4)
         self._network_requests.append(
             {"url": request.url, "method": request.method, "status": response.status,
-             "duration": round(time.monotonic() - started, 4)}
+             "duration": duration}
         )
+        self._har_raw.append({
+            "started_wall": started_wall,
+            "duration_ms": round(duration * 1000, 2),
+            "method": request.method,
+            "url": request.url,
+            "request_headers": self._safe_headers(request),
+            "post_data": self._safe_post_data(request),
+            "status": response.status,
+            "response_headers": self._safe_headers(response),
+        })
+
+    @staticmethod
+    def _safe_headers(entity: Any) -> dict[str, str]:
+        try:
+            headers = entity.headers()
+        except Exception:
+            return {}
+        return headers if isinstance(headers, dict) else {}
+
+    @staticmethod
+    def _safe_post_data(request: Any) -> str | None:
+        try:
+            data = request.post_data
+        except Exception:
+            return None
+        return data if isinstance(data, str) and data else None
+
+    def _har_dict(self) -> dict[str, Any]:
+        """Build a HAR 1.2 document from the accumulated network log.
+
+        Bodies are deliberately not captured (memory + sensitive data);
+        headers, query strings and timing are included.
+        """
+        entries: list[dict[str, Any]] = []
+        for raw in self._har_raw:
+            parsed = urlparse(raw["url"])
+            entries.append({
+                "startedDateTime": datetime.fromtimestamp(
+                    raw["started_wall"], timezone.utc
+                ).isoformat(),
+                "time": raw["duration_ms"],
+                "request": {
+                    "method": raw["method"],
+                    "url": raw["url"],
+                    "httpVersion": "HTTP/1.1",
+                    "headers": [
+                        {"name": name, "value": value}
+                        for name, value in raw["request_headers"].items()
+                    ],
+                    "queryString": [
+                        {"name": name, "value": value[0] if len(value) == 1 else value}
+                        for name, value in parse_qs(parsed.query).items()
+                    ],
+                    "postData": (
+                        {"text": raw["post_data"]} if raw["post_data"] is not None else None
+                    ),
+                },
+                "response": {
+                    "status": raw["status"],
+                    "statusText": "",
+                    "httpVersion": "HTTP/1.1",
+                    "headers": [
+                        {"name": name, "value": value}
+                        for name, value in raw["response_headers"].items()
+                    ],
+                    "content": {"size": self._content_size(raw["response_headers"])},
+                    "redirectURL": "",
+                },
+                "cache": {},
+                "timings": {
+                    "blocked": -1, "dns": -1, "connect": -1, "send": 0,
+                    "wait": raw["duration_ms"], "receive": 0, "ssl": -1,
+                },
+            })
+        return {
+            "log": {
+                "version": "1.2",
+                "creator": {"name": "kinetic-browser", "version": "1.0"},
+                "entries": entries,
+            }
+        }
+
+    @staticmethod
+    def _content_size(headers: dict[str, str]) -> int:
+        for key in ("content-length", "Content-Length"):
+            value = headers.get(key)
+            if value:
+                try:
+                    return int(value)
+                except (TypeError, ValueError):
+                    return -1
+        return -1
 
     def _record_download(self, download: Any) -> None:
         try:
@@ -358,6 +462,8 @@ class BrowserTool(Tool):
     def _execute_once(self, action: str, params: dict[str, Any]) -> ToolResult:
         if action == "save_download_to_workspace":
             return self._save_download(params)
+        if action == "export_har":
+            return ToolResult(output=self._har_dict())
         if action in ("new_tab", "close_tab", "switch_tab", "list_tabs", "get_downloads"):
             return self._tab_action(action, params)
         page = self._ensure_active_page()

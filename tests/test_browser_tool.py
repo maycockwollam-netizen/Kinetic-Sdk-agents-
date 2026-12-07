@@ -1169,3 +1169,94 @@ def test_retries_validation():
     tool = _page_tool(page)
     assert tool.execute(action="click", selector="#go", retries=99).is_error
     assert tool.execute(action="click", selector="#go", retries="3").is_error
+
+# --- HAR export ---------------------------------------------------------------
+
+class RichReq:
+    method = "GET"
+    url = "https://example.com/api?q=hello&n=1&n=2"
+    post_data = None
+
+    def headers(self):
+        return {"user-agent": "test", "accept": "application/json"}
+
+
+class RichResp:
+    status = 200
+
+    def __init__(self, req):
+        self.request = req
+
+    def headers(self):
+        return {"content-type": "application/json", "content-length": "42"}
+
+
+def test_export_har_builds_entries():
+    tool = BrowserTool()
+    req = RichReq()
+    tool._record_request_start(req)
+    tool._record_response(RichResp(req))
+    har = tool.execute(action="export_har").output
+    assert har["log"]["version"] == "1.2"
+    entry = har["log"]["entries"][0]
+    assert entry["request"]["method"] == "GET"
+    assert entry["request"]["url"] == "https://example.com/api?q=hello&n=1&n=2"
+    assert entry["request"]["queryString"] == [
+        {"name": "q", "value": "hello"}, {"name": "n", "value": ["1", "2"]}
+    ]
+    assert entry["request"]["headers"][0] == {"name": "user-agent", "value": "test"}
+    assert entry["response"]["status"] == 200
+    assert entry["response"]["content"]["size"] == 42
+    assert "startedDateTime" in entry
+    assert entry["timings"]["wait"] >= 0
+
+
+def test_export_har_empty():
+    tool = BrowserTool()
+    har = tool.execute(action="export_har").output
+    assert har["log"]["entries"] == []
+    assert har["log"]["version"] == "1.2"
+
+
+def test_export_har_tolerates_missing_headers_and_post_data():
+    class Req:
+        url = "http://x/"
+        method = "GET"
+
+    class Resp:
+        request = Req()
+        status = 200
+
+    tool = BrowserTool()
+    tool._record_request_start(Req())
+    tool._record_response(Resp())
+    har = tool.execute(action="export_har").output
+    entry = har["log"]["entries"][0]
+    assert entry["request"]["headers"] == []
+    assert entry["response"]["status"] == 200
+
+
+def test_har_captures_post_data():
+    class PostReq:
+        method = "POST"
+        url = "http://x/submit"
+        post_data = '{"a": 1}'
+
+        def headers(self):
+            return {"content-type": "application/json"}
+
+    class Resp:
+        status = 201
+
+        def __init__(self, req):
+            self.request = req
+
+        def headers(self):
+            return {}
+
+    tool = BrowserTool()
+    req = PostReq()
+    tool._record_request_start(req)
+    tool._record_response(Resp(req))
+    entry = tool.execute(action="export_har").output["log"]["entries"][0]
+    assert entry["request"]["postData"] == {"text": '{"a": 1}'}
