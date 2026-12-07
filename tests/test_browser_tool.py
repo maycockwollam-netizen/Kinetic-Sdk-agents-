@@ -20,9 +20,13 @@ from kinetic_sdk.workspace.manager import LocalWorkspace
 class FakeMouse:
     def __init__(self):
         self.wheels = []
+        self.clicks = []
 
     def wheel(self, dx, dy):
         self.wheels.append((dx, dy))
+
+    def click(self, x, y):
+        self.clicks.append((x, y))
 
 
 class FakeKeyboard:
@@ -83,6 +87,7 @@ class FakePage:
         self.context = FakeContext()
         self.routes = []
         self.accessibility = FakeAccessibility({"role": "textbox", "name": "Search"})
+        self.clicked_selectors = []
 
     def is_closed(self):
         return self._closed
@@ -97,7 +102,7 @@ class FakePage:
         self.url = url
 
     def click(self, selector, timeout=None):
-        pass
+        self.clicked_selectors.append((selector, timeout))
 
     def fill(self, selector, text, timeout=None):
         pass
@@ -1413,3 +1418,78 @@ def test_describe_page_vision_model_error():
     result = tool.execute(action="describe_page", task="x")
     assert result.is_error
     assert "vision model failed" in result.error
+# --- vision upgrades: SoM / click_at / visual_verify --------------------------
+
+def test_annotate_som_numbers_interactive_elements():
+    page = FakePage()
+    page.eval_result = [
+        {"index": 1, "tag": "button", "text": "Go", "type": ""},
+        {"index": 2, "tag": "input", "text": "", "type": "text"},
+    ]
+    tool = _page_tool(page)
+    result = tool.execute(action="annotate_som")
+    assert not result.is_error
+    assert result.output == [
+        {"index": 1, "tag": "button", "text": "Go", "type": ""},
+        {"index": 2, "tag": "input", "text": "", "type": "text"},
+    ]
+    assert result.metadata["count"] == 2
+    assert result.metadata["image_base64"]  # screenshot with overlays
+    assert page.evaluated  # the SDK-owned SOM script ran
+    assert tool._som_targets[1]["text"] == "Go"
+
+
+def test_annotate_som_tolerates_non_list_evaluate():
+    page = FakePage()
+    page.eval_result = "not a list"
+    tool = _page_tool(page)
+    result = tool.execute(action="annotate_som")
+    assert not result.is_error
+    assert result.output == []
+    assert result.metadata["count"] == 0
+
+
+def test_click_label_uses_data_attribute_selector():
+    page = FakePage()
+    tool = _page_tool(page)
+    result = tool.execute(action="click_label", index=7)
+    assert not result.is_error
+    assert result.output == "clicked label 7"
+    assert page.clicked_selectors == [('[data-md-click-index="7"]', None)]
+    assert tool.execute(action="click_label", index=0).is_error
+
+
+def test_click_at_pixel_coordinates():
+    page = FakePage()
+    tool = _page_tool(page)
+    assert tool.execute(action="click_at", x=120, y=340).output == "clicked at (120,340)"
+    assert page.mouse.clicks == [(120, 340)]
+    assert tool.execute(action="click_at", x=-1, y=0).is_error
+    assert tool.execute(action="click_at", x=0, y="bad").is_error
+
+
+def test_visual_verify_confirms_after_retry():
+    page = FakePage()
+    tool = _vision_tool(
+        page,
+        MockLLMClient([
+            LLMResponse(content="NO still loading"),
+            LLMResponse(content="YES form visible"),
+        ]),
+    )
+    result = tool.execute(action="visual_verify", task="is the submit button visible?")
+    assert not result.is_error
+    assert result.output == "verified (after 1 retries)"
+    assert len(tool._vision_llm.calls) == 2  # screenshot -> vision -> retry
+    assert len(page.evaluated) == 0  # no JS; screenshots + vision only
+
+
+def test_visual_verify_gives_up_after_retries():
+    tool = _vision_tool(
+        FakePage(),
+        MockLLMClient([LLMResponse(content="NO still loading")] * 3),
+    )
+    result = tool.execute(action="visual_verify", task="x", retries=2)
+    assert result.is_error
+    assert "not verified after 2 retries" in result.error
+    assert len(tool._vision_llm.calls) == 3  # initial + 2 retries

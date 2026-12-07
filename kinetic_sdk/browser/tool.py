@@ -14,7 +14,7 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 from kinetic_sdk.conversation.state import ConversationState
-from kinetic_sdk.llm.client import LLMClient
+from kinetic_sdk.llm.client import LLMClient, Message
 from kinetic_sdk.secret.value import SecretValue
 from kinetic_sdk.tool.base import Tool, ToolResult
 from kinetic_sdk.workspace.base import WorkspaceBase, WorkspaceError
@@ -53,6 +53,63 @@ _VISION_SYSTEM = (
     "and UI elements precisely and concisely from the provided screenshot, "
     "focusing on what the agent needs to act on. State uncertainty, don't invent."
 )
+
+#: System prompt for ``visual_verify``: a strict yes/no binary check.
+_VISION_VERIFY_SYSTEM = (
+    "You verify UI state from a screenshot. Answer with exactly one word, "
+    "YES or NO, then a one-line note. YES only when the screenshot clearly "
+    "shows what was asked; otherwise NO."
+)
+
+#: Cap on annotated elements so a big page cannot flood the model/context.
+_SOM_MAX_TARGETS = 300
+
+#: Self-signed script used by ``annotate_som``: numbers interactive elements
+#: with an overlay label and tags each element with ``data-md-click-index`` so
+#: ``click_label`` can hit it exactly. Written by the SDK (not user JS).
+_SOM_SCRIPT = """
+(function () {
+  var olds = document.querySelectorAll('.md-som-label, [data-md-click-index]');
+  for (var i = 0; i < olds.length; i++) {
+    olds[i].parentNode.removeChild(olds[i]);
+  }
+  var els = Array.from(document.querySelectorAll(
+    'a[href], button, input:not([type=hidden]), select, textarea, ' +
+    '[role=button], [role=link], [role=tab], [contenteditable=true]'
+  ));
+  var out = [];
+  var seen = new Set();
+  var index = 0;
+  for (var i = 0; i < els.length; i++) {
+    var el = els[i];
+    if (seen.has(el)) continue;
+    seen.add(el);
+    var style = window.getComputedStyle(el);
+    var rect = el.getBoundingClientRect();
+    if (style.visibility === 'hidden' || style.display === 'none') continue;
+    if (rect.width < 4 || rect.height < 4) continue;
+    if (rect.bottom < 0 || rect.top > window.innerHeight) continue;
+    if (index >= %d) break;
+    index += 1;
+    el.setAttribute('data-md-click-index', String(index));
+    var label = document.createElement('div');
+    label.className = 'md-som-label';
+    label.textContent = String(index);
+    label.style.cssText =
+      'position:fixed;left:' + rect.left + 'px;top:' + (rect.top - 10) + 'px;' +
+      'background:#ff5722;color:#fff;font:bold 12px/16px monospace;' +
+      'padding:1px 5px;border-radius:8px;z-index:2147483647;pointer-events:none;';
+    document.body.appendChild(label);
+    out.push({
+      index: index,
+      tag: (el.tagName || '').toLowerCase(),
+      text: (el.innerText || el.value || '').trim().slice(0, 40),
+      type: (el.getAttribute('type') || '').toLowerCase()
+    });
+  }
+  return out;
+})()
+""" % _SOM_MAX_TARGETS
 
 #: Default number of self-healing retries for interactive actions.
 _DEFAULT_RETRIES = 3
@@ -96,12 +153,15 @@ class BrowserTool(Tool):
                 "wait_for_navigation", "save_download_to_workspace",
                 "evaluate", "network_block", "get_storage_state", "set_cookies",
                 "get_accessibility_tree", "export_har", "persist_session", "load_session",
-                "describe_page",
+                "describe_page", "annotate_som", "click_label", "click_at",
+                "visual_verify",
             ]},
             "url": {"type": "string"},
             "selector": {"type": "string"},
             "text": {"type": "string"},
-            "task": {"type": "string", "description": "Natural-language question for describe_page to answer from the screenshot."},
+            "task": {"type": "string", "description": "Natural-language question for describe_page / visual_verify to answer from the screenshot."},
+            "x": {"type": "integer", "minimum": 0, "description": "Pixel x-coordinate for click_at."},
+            "y": {"type": "integer", "minimum": 0, "description": "Pixel y-coordinate for click_at."},
             "value": {"type": "string", "description": "Option value to select for select_option."},
             "key": {"type": "string", "description": "Keyboard key to press, e.g. Enter, Tab, Escape."},
             "name": {"type": "string", "description": "Download filename (as listed by get_downloads) to save into the workspace."},
@@ -139,6 +199,8 @@ class BrowserTool(Tool):
         #: read a screenshot. The SDK's client translation already forwards
         #: base64 image blocks to providers, so any multimodal model works.
         self._vision_llm = vision_llm
+        #: index -> {tag, text, type} from the last ``annotate_som`` run.
+        self._som_targets: dict[int, dict[str, Any]] = {}
         self._playwright: Any = None
         self._browser: Any = None
         self._pages: list[Any] = []
@@ -587,6 +649,14 @@ class BrowserTool(Tool):
             return self._load_session(page, params)
         if action == "describe_page":
             return self._describe_page(page, params)
+        if action == "annotate_som":
+            return self._annotate_som(page, params)
+        if action == "click_label":
+            return self._click_label(page, params)
+        if action == "click_at":
+            return self._click_at(page, params)
+        if action == "visual_verify":
+            return self._visual_verify(page, params)
         return ToolResult(error=f"unsupported browser action: {action!r}")
 
     def _evaluate(self, page: Any, params: dict[str, Any]) -> ToolResult:
@@ -717,6 +787,15 @@ class BrowserTool(Tool):
             page.context.add_cookies(cookies)
         return ToolResult(output=f"restored {len(cookies)} cookie(s) from {name}")
 
+    @staticmethod
+    def _vision_message(text: str, image_bytes: bytes) -> list[Message]:
+        """A multimodal user turn (text + base64 image) for the vision model."""
+        state = ConversationState()
+        state.add_user_message_with_image(
+            text, base64.b64encode(image_bytes).decode("ascii"), "image/png"
+        )
+        return state.messages
+
     def _describe_page(self, page: Any, params: dict[str, Any]) -> ToolResult:
         """Ask the configured vision model to read a screenshot and answer *task*."""
         task = self._required_string(params, "task")
@@ -728,15 +807,91 @@ class BrowserTool(Tool):
             image = page.screenshot(type="png")
         except Exception as exc:
             return ToolResult(error=f"failed to capture screenshot: {exc}")
-        state = ConversationState()
-        state.add_user_message_with_image(
-            task, base64.b64encode(image).decode("ascii"), "image/png"
-        )
         try:
-            response = self._vision_llm.chat(state.messages, system=_VISION_SYSTEM)
+            response = self._vision_llm.chat(
+                self._vision_message(task, image), system=_VISION_SYSTEM
+            )
         except Exception as exc:
             return ToolResult(error=f"vision model failed: {exc}")
         return ToolResult(output=response.content or "(model returned no description)")
+
+    def _annotate_som(self, page: Any, params: dict[str, Any]) -> ToolResult:
+        """Number interactive elements with an overlay so vision can click exactly."""
+        try:
+            targets = page.evaluate(_SOM_SCRIPT)
+        except Exception as exc:
+            return ToolResult(error=f"annotate_som failed: {exc}")
+        if not isinstance(targets, list):
+            targets = []
+        self._som_targets = {
+            t["index"]: t
+            for t in targets
+            if isinstance(t, dict) and isinstance(t.get("index"), int)
+        }
+        try:
+            image = page.screenshot(type="png")
+        except Exception as exc:
+            return ToolResult(error=f"failed to capture screenshot: {exc}")
+        return ToolResult(
+            output=[self._som_targets[i] for i in sorted(self._som_targets)],
+            metadata={
+                "image_base64": base64.b64encode(image).decode("ascii"),
+                "count": len(self._som_targets),
+            },
+        )
+
+    def _click_label(self, page: Any, params: dict[str, Any]) -> ToolResult:
+        index = params.get("index")
+        if not isinstance(index, int) or isinstance(index, bool) or index <= 0:
+            raise ValueError("index must be a positive integer (see annotate_som)")
+        selector = f'[data-md-click-index="{index}"]'
+        retries = self._interact_with_retry(
+            page, lambda: page.click(selector, timeout=self._timeout(params)), params
+        )
+        return ToolResult(output=f"clicked label {index}{self._retry_suffix(retries)}")
+
+    def _click_at(self, page: Any, params: dict[str, Any]) -> ToolResult:
+        x = params.get("x")
+        y = params.get("y")
+        if not isinstance(x, int) or isinstance(x, bool) or x < 0:
+            raise ValueError("x must be a non-negative integer")
+        if not isinstance(y, int) or isinstance(y, bool) or y < 0:
+            raise ValueError("y must be a non-negative integer")
+        retries = self._interact_with_retry(
+            page, lambda: page.mouse.click(x, y), params
+        )
+        return ToolResult(output=f"clicked at ({x},{y}){self._retry_suffix(retries)}")
+
+    def _visual_verify(self, page: Any, params: dict[str, Any]) -> ToolResult:
+        """Ask the vision model YES/NO if *task* is now visible, retrying."""
+        task = self._required_string(params, "task")
+        if self._vision_llm is None:
+            return ToolResult(
+                error="no vision_llm configured; pass vision_llm= to BrowserTool"
+            )
+        retries = self._retries(params)
+        last = ""
+        for attempt in range(retries + 1):
+            if attempt:
+                ms = _RETRY_BACKOFF_MS[min(attempt, len(_RETRY_BACKOFF_MS) - 1)]
+                page.wait_for_timeout(ms)
+            try:
+                image = page.screenshot(type="png")
+            except Exception as exc:
+                return ToolResult(error=f"failed to capture screenshot: {exc}")
+            try:
+                response = self._vision_llm.chat(
+                    self._vision_message(
+                        f"Answer YES or NO, then a one-line note.\n{task}", image
+                    ),
+                    system=_VISION_VERIFY_SYSTEM,
+                )
+            except Exception as exc:
+                return ToolResult(error=f"vision model failed: {exc}")
+            last = response.content or ""
+            if last.strip().upper().startswith("YES"):
+                return ToolResult(output=f"verified{self._retry_suffix(attempt)}")
+        return ToolResult(error=f"not verified after {retries} retries: {last}")
 
     def _scroll(self, page: Any, params: dict[str, Any]) -> ToolResult:
         direction = params.get("direction", "down")

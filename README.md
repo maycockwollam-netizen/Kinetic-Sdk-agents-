@@ -153,9 +153,10 @@ python -m playwright install chromium
 Actions: `navigate`, `click`, `type`, `scroll`, `press`, `hover`,
 `select_option`, `back`, `forward`, `reload`, `get_text`, `wait`,
 `wait_for_navigation`, `evaluate`, `network_block`, `screenshot`,
-`snapshot`, `get_accessibility_tree`, `describe_page` (ask a configured
-vision LLM to read a screenshot), `wait_for_selector`,
+`snapshot`, `get_accessibility_tree`, `wait_for_selector`,
 `get_console_logs`, `get_network_requests`, `export_har`, `get_storage_state`,
+`describe_page`, `annotate_som`, `click_label`, `click_at`, `visual_verify`
+(vision-driven actions — see below),
 `set_cookies`, `persist_session`, `load_session` (encrypted session
 persistence via the optional `[crypto]` extra — Fernet, key from a secret
 registry, never written in plaintext), plus multi-tab management
@@ -169,10 +170,21 @@ aborts requests matching the given URL globs. `get_storage_state` /
 `set_cookies` round-trip cookies/session state in memory (the SDK never
 writes cookies to disk).
 
-`describe_page` reads the current screenshot with a **vision-capable
-`LLMClient`** (pass it via `BrowserTool(vision_llm=...)`) and answers your
-`task` — the SDK's client translation already forwards base64 image blocks
-to providers, so any multimodal model works.
+Vision-driven actions (require `BrowserTool(vision_llm=<LLMClient>)` — the
+client translation already forwards base64 image blocks, so any multimodal
+model works):
+
+- **`describe_page(task)`** — read the current screenshot and answer a question.
+- **`annotate_som()`** — the SDK runs its own JS to number every interactive
+  element with an overlay `[1] [2] …` (tagging each with `data-md-click-index`)
+  and returns the numbered screenshot + a map, so the model says "click 12";
+  **`click_label(index)`** then hits that element *exactly* via the data
+  attribute — no selector guessing.
+- **`click_at(x, y)`** — click raw pixel coordinates (canvas/games/maps where
+  CSS selectors can't reach).
+- **`visual_verify(task)`** — screenshot → ask the vision model YES/NO that a
+  change happened, retrying with backoff until confirmed (pairs with the
+  self-healing retries).
 
 Interactive actions (`click`, `type`, `hover`, `select_option`) are
 **self-healing**: on a transient timeout/selector-not-found they re-wait with
