@@ -154,7 +154,7 @@ Actions: `navigate`, `click`, `type`, `scroll`, `press`, `hover`,
 `select_option`, `back`, `forward`, `reload`, `get_text`, `wait`,
 `wait_for_navigation`, `evaluate`, `network_block`, `screenshot`,
 `snapshot`, `get_accessibility_tree`, `wait_for_selector`,
-`get_console_logs`, `get_network_requests`, `get_storage_state`,
+`get_console_logs`, `get_network_requests`, `export_har`, `get_storage_state`,
 `set_cookies`, plus multi-tab management
 (`new_tab`, `switch_tab`, `close_tab`, `list_tabs`),
 `get_downloads` and `save_download_to_workspace` (streams a recorded
