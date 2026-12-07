@@ -80,6 +80,29 @@ class FakeAccessibility:
         return self.tree() if callable(self.tree) else self.tree
 
 
+class _Target:
+    """Proxy returned by ``locator``: configurable for target-validation tests."""
+
+    def __init__(self, page):
+        self._page = page
+
+    def count(self):
+        return self._page.locator_targets["count"]
+
+    def is_visible(self):
+        return self._page.locator_targets["visible"]
+
+    def is_enabled(self):
+        return self._page.locator_targets["enabled"]
+
+    def scroll_into_view_if_needed(self):
+        self._page.scrolled_into_view.append(True)
+
+    def screenshot(self, **kwargs):
+        self._page.locator_screenshot = kwargs
+        return b"LOC-PNG" if kwargs.get("type") != "jpeg" else b"LOC-JPEG"
+
+
 class FakePage:
     def __init__(self, url="about:blank", title="Tab"):
         self.url = url
@@ -100,6 +123,10 @@ class FakePage:
         self.screenshot_kwargs = []
         self.locators = []
         self.locator_screenshot = None
+        self.double_clicks = []
+        self._viewport_value: dict[str, int] | None = None
+        self.locator_targets = {"count": 1, "visible": True, "enabled": True}
+        self.scrolled_into_view: list[bool] = []
 
     def is_closed(self):
         return self._closed
@@ -109,6 +136,16 @@ class FakePage:
 
     def title(self):
         return self._title
+
+    def viewport_size(self):
+        return self._viewport_value or {"width": 1280, "height": 720}
+
+    def locator(self, selector):
+        self.locators.append(selector)
+        return _Target(self)
+
+    def dblclick(self, selector, timeout=None):
+        self.double_clicks.append((selector, timeout))
 
     def goto(self, url):
         self.url = url
@@ -122,10 +159,6 @@ class FakePage:
     def screenshot(self, **kwargs):
         self.screenshot_kwargs.append(kwargs)
         return b"PNG-BYTES" if kwargs.get("type") != "jpeg" else b"JPEG-BYTES"
-
-    def locator(self, selector):
-        self.locators.append(selector)
-        return _FakeLocator(self)
 
     def wait_for_selector(self, selector, timeout=None):
         pass
@@ -505,7 +538,7 @@ def test_container_ip_trims_stdout(monkeypatch):
 def test_execute_recovers_then_returns_recovery_error():
     def exploding_factory():
         browser = FakeBrowser()
-        browser.new_page = lambda: ExplodingPage(ValueError("boom"))
+        browser.new_page = lambda: ExplodingPage(RuntimeError("boom"))
         return browser
 
     tool = BrowserTool()
@@ -1452,8 +1485,9 @@ def test_annotate_som_numbers_interactive_elements():
     ]
     assert result.metadata["count"] == 2
     assert result.metadata["image_base64"]  # screenshot with overlays
+    assert result.metadata["som_generation"]
     assert page.evaluated  # the SDK-owned SOM script ran
-    assert tool._som_targets[1]["text"] == "Go"
+    assert tool._active_tab().som_targets[1]["text"] == "Go"
 
 
 def test_annotate_som_tolerates_non_list_evaluate():
@@ -1466,14 +1500,23 @@ def test_annotate_som_tolerates_non_list_evaluate():
     assert result.metadata["count"] == 0
 
 
-def test_click_label_uses_data_attribute_selector():
+def test_click_label_after_annotate_uses_data_attribute_selector():
     page = FakePage()
+    page.eval_result = [{"index": 7, "tag": "button", "text": "Go", "type": ""}]
     tool = _page_tool(page)
+    assert not tool.execute(action="annotate_som").is_error
     result = tool.execute(action="click_label", index=7)
     assert not result.is_error
     assert result.output == "clicked label 7"
     assert page.clicked_selectors == [('[data-md-click-index="7"]', None)]
     assert tool.execute(action="click_label", index=0).is_error
+
+
+def test_click_label_detects_stale_target_without_annotate():
+    tool = _page_tool(FakePage())
+    result = tool.execute(action="click_label", index=7)
+    assert result.is_error
+    assert "stale" in result.error
 
 
 def test_click_at_pixel_coordinates():
@@ -1513,7 +1556,6 @@ def test_visual_verify_gives_up_after_retries():
 # --- vision optimisation: clip/selector/JPEG, JSON, before/after ---------------
 
 def _describe_via(page, past_responses=None, **execute_params):
-    """Run describe_page and expose what the vision model received."""
     seen = []
     responses = past_responses or ["ok"]
 
@@ -1595,3 +1637,163 @@ def test_describe_quality_validation():
     result, _ = _describe_via(FakePage(), ["ok"], quality=0)
     assert result.is_error
     assert "quality" in result.error
+
+# --- Vision Engine: observe / verify / vision_action + SoM per-tab + policy ---
+
+def _engine_tool(pages=None, vision=None, **kw):
+    tool = BrowserTool(vision_llm=vision, **kw)
+    tool._playwright = FakePlaywright(FakeBrowser)
+    tool._browser = FakeBrowser()
+    if pages:
+        tool._pages = [p for p in pages]
+    return tool
+
+
+def test_observe_page_structurs_active_tab():
+    page = FakePage(url="https://example.com", title="Example")
+    page.accessibility = FakeAccessibility({"role": "main", "name": "Body"})
+    tool = _engine_tool([page])
+    obs = tool.execute(action="observe_page").output
+    assert obs["url"] == "https://example.com"
+    assert obs["title"] == "Example"
+    assert obs["viewport"] == {"width": 1280, "height": 720}
+    assert "Body" in obs["accessibility"]
+    # screenshot only when asked, and kept out of the text output
+    assert "image_base64" not in obs
+    with_img = tool.execute(action="observe_page", screenshot=True)
+    assert "image_base64" in with_img.metadata
+    assert "image_base64" not in with_img.output
+
+
+def test_verify_action_dom_present_and_absent():
+    page = FakePage()
+    tool = _engine_tool([page])
+    assert tool.execute(action="verify_action", task="submit", selector="#go", expect="present").output == "SUCCESS"
+    page.locator_targets["visible"] = False
+    assert tool.execute(action="verify_action", task="gone", selector="#go", expect="absent").output == "SUCCESS"
+    assert tool.execute(action="verify_action", task="gone", selector="#go", expect="present").output == "FAILURE"
+
+
+def test_verify_action_vision_yes_no_uncertain_timeout():
+    # YES -> SUCCESS
+    t1 = _engine_tool([FakePage()], vision=MockLLMClient([LLMResponse(content="YES done")]))
+    assert t1.execute(action="verify_action", task="saved").output == "SUCCESS"
+    # NO -> FAILURE
+    t2 = _engine_tool([FakePage()], vision=MockLLMClient([LLMResponse(content="NO not yet")]))
+    assert t2.execute(action="verify_action", task="saved").output == "FAILURE"
+    # neither -> UNCERTAIN
+    t3 = _engine_tool([FakePage()], vision=MockLLMClient([LLMResponse(content="maybe")]))
+    assert t3.execute(action="verify_action", task="saved").output == "UNCERTAIN"
+    # a vision-call failure is reported as TIMEOUT (not a silent success)
+    def raising(messages, tools, system):
+        raise TimeoutError("llm timed out")
+
+    t4 = _engine_tool([FakePage()], vision=MockLLMClient([raising]))
+    assert t4.execute(action="verify_action", task="saved").output == "TIMEOUT"
+    # no selector + no vision -> error
+    t5 = _engine_tool([FakePage()])
+    assert t5.execute(action="verify_action", task="x").is_error
+
+
+def test_vision_action_grounds_and_clicks():
+    page = FakePage()
+    page.eval_result = [{"index": 3, "tag": "button", "text": "Submit", "type": ""}]
+    tool = _engine_tool(
+        [page],
+        vision=MockLLMClient([LLMResponse(content='{"label": 3, "action": "click"}')]),
+    )
+    result = tool.execute(action="vision_action", task="submit the form")
+    assert not result.is_error
+    assert result.output == "click on label 3"
+    assert page.clicked_selectors == [('[data-md-click-index="3"]', None)]
+
+
+def test_vision_action_rejects_unverified_label_bounded():
+    page = FakePage()
+    page.eval_result = [{"index": 2, "tag": "button", "text": "OK", "type": ""}]
+
+    def vision(messages, tools, system):
+        return LLMResponse(content='{"label": 99, "action": "click"}')  # not in map
+
+    tool = _engine_tool([page], vision=MockLLMClient([vision]))
+    result = tool.execute(action="vision_action", task="do it")
+    assert result.is_error
+    assert "could not ground a target" in result.error
+    # bounded: no unbounded loop -> the mock consumed exactly 2 replies
+    assert len(tool._vision_llm.calls) == 2
+
+
+def test_vision_action_requires_vision_llm():
+    tool = _engine_tool([FakePage()])
+    assert tool.execute(action="vision_action", task="click").is_error
+
+
+def test_som_is_per_tab():
+    a = FakePage(); a.eval_result = [{"index": 1, "tag": "button", "text": "A", "type": ""}]
+    b = FakePage(); b.eval_result = [{"index": 1, "tag": "input", "text": "", "type": "text"}]
+    tool = _engine_tool([a, b])
+    tool._active_index = 0
+    tool.execute(action="annotate_som")  # tab 0 -> button A
+    tool.execute(action="switch_tab", index=1)
+    tool.execute(action="annotate_som")  # tab 1 -> input
+    assert tool._tabs[0].som_targets[1]["tag"] == "button"
+    assert tool._tabs[1].som_targets[1]["tag"] == "input"
+    # generations differ
+    assert tool._tabs[0].som_generation != tool._tabs[1].som_generation
+    # switching back keeps tab 0's SoM valid for clicking
+    tool.execute(action="switch_tab", index=0)
+    assert not tool.execute(action="click_label", index=1).is_error
+
+
+def test_navigation_invalidates_som_target():
+    page = FakePage(); page.eval_result = [{"index": 1, "tag": "button", "text": "Go", "type": ""}]
+    tool = _engine_tool([page])
+    tool.execute(action="annotate_som")
+    assert tool._active_tab().som_generation is not None
+    tool.execute(action="navigate", url="https://example.com/new")
+    assert tool._active_tab().som_generation is None
+    assert tool._active_tab().som_targets == {}
+    assert tool.execute(action="click_label", index=1).is_error
+
+
+def test_click_label_blocks_detached_or_disabled_target():
+    page = FakePage(); page.eval_result = [{"index": 1, "tag": "button", "text": "Go", "type": ""}]
+    tool = _engine_tool([page])
+    tool.execute(action="annotate_som")
+    page.locator_targets["visible"] = False
+    assert tool.execute(action="click_label", index=1).is_error
+    page.locator_targets["visible"] = True
+    page.locator_targets["count"] = 2  # ambiguous
+    assert tool.execute(action="click_label", index=1).is_error
+
+
+def test_click_at_blocks_out_of_viewport():
+    tool = _engine_tool([FakePage()])  # default viewport 1280x720
+    assert tool.execute(action="click_at", x=5000, y=10).is_error
+    assert "outside the viewport" in tool.execute(action="click_at", x=5000, y=10).error
+
+
+def test_sandbox_required_fails_closed():
+    tool = BrowserTool(sandbox_mode="required")
+    tool._playwright = FakePlaywright(FakeBrowser)
+    result = tool.execute(action="navigate", url="https://example.com")
+    assert result.is_error
+    assert "sandbox mode is 'required'" in result.error
+    assert tool.launch_mode == "local"  # never switched to a real sandbox
+
+
+def test_sandbox_preferred_falls_back_to_local():
+    tool = BrowserTool(sandbox_mode="preferred")
+    tool._playwright = FakePlaywright(FakeBrowser)
+    result = tool.execute(action="navigate", url="https://example.com")
+    assert not result.is_error
+    assert tool.launch_mode == "local"
+
+
+def test_navigation_policy_blocks_bad_scheme_and_private_host():
+    tool = _engine_tool([FakePage()])
+    assert "scheme" in tool.execute(action="navigate", url="file:///etc/passwd").error
+    assert "scheme" in tool.execute(action="navigate", url="javascript:alert(1)").error
+    assert "not reachable" in tool.execute(action="navigate", url="http://127.0.0.1/x").error
+    assert "not reachable" in tool.execute(action="navigate", url="http://192.168.1.1/x").error
+    assert not tool.execute(action="navigate", url="https://public.example.com/x").is_error
