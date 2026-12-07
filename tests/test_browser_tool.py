@@ -1,14 +1,33 @@
 from __future__ import annotations
 
+import base64
 import builtins
+import subprocess
 from pathlib import Path
 
 import pytest
 
 from kinetic_sdk.browser import BrowserTool
 from kinetic_sdk.workspace.base import CommandResult, WorkspaceBase
+from kinetic_sdk.workspace.docker_workspace import DockerWorkspace
 
 # --- fake Playwright objects (no real Chromium needed) ----------------------
+
+class FakeMouse:
+    def __init__(self):
+        self.wheels = []
+
+    def wheel(self, dx, dy):
+        self.wheels.append((dx, dy))
+
+
+class FakeKeyboard:
+    def __init__(self):
+        self.pressed = []
+
+    def press(self, key):
+        self.pressed.append(key)
+
 
 class FakePage:
     def __init__(self, url="about:blank", title="Tab"):
@@ -16,6 +35,12 @@ class FakePage:
         self._closed = False
         self._title = title
         self._handlers = {}
+        self.mouse = FakeMouse()
+        self.keyboard = FakeKeyboard()
+        self.evaluated = []
+        self.go_backs = 0
+        self.go_forwards = 0
+        self.reloads = 0
 
     def is_closed(self):
         return self._closed
@@ -46,6 +71,18 @@ class FakePage:
 
     def on(self, event, handler):
         self._handlers[event] = handler
+
+    def go_back(self):
+        self.go_backs += 1
+
+    def go_forward(self):
+        self.go_forwards += 1
+
+    def reload(self):
+        self.reloads += 1
+
+    def evaluate(self, script):
+        self.evaluated.append(script)
 
 
 class FakeBrowser:
@@ -184,6 +221,506 @@ def test_recovery_when_active_page_closed():
     assert len(tool._pages) == 1
     assert tool._pages[0] is not first
     assert tool._pages[0].url == "http://example.com"
+
+
+# --- extra fakes for docker-CDP, recovery and edge branches ------------------
+
+class FakeCdpChromium(FakeChromium):
+    """A chromium that can connect over CDP (the docker sandbox mode)."""
+
+    def __init__(self, factory, *, connect_error=None):
+        super().__init__(factory)
+        self._connect_error = connect_error
+        self.connect_urls = []
+
+    def connect_over_cdp(self, url):
+        self.connect_urls.append(url)
+        if self._connect_error is not None:
+            raise self._connect_error
+        return self._factory()
+
+
+class FakeDockerWorkspace(DockerWorkspace):
+    """A real ``DockerWorkspace`` whose ``run_command`` never touches Docker."""
+
+    def __init__(self, *, exit_code=0):
+        super().__init__(mode="exec", container="fake-container", workdir="/workspace")
+        self.exit_code = exit_code
+
+    def run_command(self, command, *, timeout=None, cwd=None) -> CommandResult:
+        return CommandResult(output="", exit_code=self.exit_code, duration_seconds=0.0)
+
+
+class FakeProc:
+    def __init__(self, stdout="", returncode=0):
+        self.stdout = stdout
+        self.returncode = returncode
+
+
+class RecordingPage(FakePage):
+    def __init__(self):
+        super().__init__()
+        self.clicked = []
+        self.filled = []
+        self.waited = []
+
+    def click(self, selector, timeout=None):
+        self.clicked.append((selector, timeout))
+
+    def fill(self, selector, text, timeout=None):
+        self.filled.append((selector, text, timeout))
+
+    def wait_for_selector(self, selector, timeout=None):
+        self.waited.append((selector, timeout))
+
+    def screenshot(self, type="png"):
+        return b"IMG"
+
+
+class ExplodingPage(FakePage):
+    def __init__(self, error):
+        super().__init__()
+        self._error = error
+
+    def goto(self, url):
+        raise self._error
+
+
+class BrokenSnapshotPage(FakePage):
+    """A page whose title/body/url accessors all raise (snapshot resilience)."""
+
+    def __init__(self):
+        # Intentionally bypass FakePage.__init__: ``url`` is a read-only property
+        # here, so the base class cannot assign ``self.url`` on it.
+        self._closed = False
+        self._handlers = {}
+
+    @property
+    def url(self):
+        raise RuntimeError("no url")
+
+    def title(self):
+        raise RuntimeError("no title")
+
+    def inner_text(self, selector):
+        raise RuntimeError("no body")
+
+
+class CloseRaisingPage(FakePage):
+    def close(self):
+        raise RuntimeError("page close boom")
+
+
+class CloseRaisingBrowser(FakeBrowser):
+    def close(self):
+        raise RuntimeError("browser close boom")
+
+
+class FlakyConnectedBrowser(FakeBrowser):
+    def is_connected(self):
+        raise RuntimeError("stuck connection")
+
+
+class RaisingPlaywright(FakePlaywright):
+    def stop(self):
+        raise RuntimeError("playwright stop boom")
+
+
+def _fake_pw_with_cdp(factory=FakeBrowser, *, connect_error=None):
+    fake_pw = FakePlaywright(factory)
+    fake_pw.chromium = FakeCdpChromium(factory, connect_error=connect_error)
+    return fake_pw
+
+
+# --- docker-CDP sandbox mode -------------------------------------------------
+
+def test_docker_cdp_launch_success(monkeypatch):
+    monkeypatch.setattr(
+        subprocess, "run", lambda cmd, *a, **k: FakeProc(stdout="172.17.0.2\n")
+    )
+    tool = BrowserTool(workspace=FakeDockerWorkspace())
+    tool._playwright = _fake_pw_with_cdp()
+    result = tool.execute(action="navigate", url="http://example.com")
+    assert not result.is_error
+    assert tool.launch_mode == "docker-cdp"
+    assert tool._pages and tool._pages[0].url == "http://example.com"
+    assert tool._playwright.chromium.connect_urls == ["http://172.17.0.2:9222"]
+
+
+def test_docker_cdp_falls_back_when_launch_command_fails():
+    tool = BrowserTool(workspace=FakeDockerWorkspace(exit_code=1))
+    tool._playwright = _fake_pw_with_cdp()
+    result = tool.execute(action="navigate", url="http://example.com")
+    assert not result.is_error
+    assert tool.launch_mode == "local"
+
+
+def test_docker_cdp_falls_back_when_container_ip_empty(monkeypatch):
+    monkeypatch.setattr(
+        subprocess, "run", lambda cmd, *a, **k: FakeProc(stdout="")
+    )
+    tool = BrowserTool(workspace=FakeDockerWorkspace())
+    tool._playwright = _fake_pw_with_cdp()
+    result = tool.execute(action="navigate", url="http://example.com")
+    assert not result.is_error
+    assert tool.launch_mode == "local"
+
+
+def test_docker_cdp_falls_back_when_cdp_connect_fails(monkeypatch):
+    monkeypatch.setattr(
+        subprocess, "run", lambda cmd, *a, **k: FakeProc(stdout="172.17.0.2\n")
+    )
+    tool = BrowserTool(workspace=FakeDockerWorkspace())
+    tool._playwright = _fake_pw_with_cdp(connect_error=RuntimeError("refused"))
+    result = tool.execute(action="navigate", url="http://example.com")
+    assert not result.is_error
+    assert tool.launch_mode == "local"
+
+
+def test_fresh_local_launch_for_non_docker_workspace():
+    tool = BrowserTool(workspace=DummyWorkspace())  # no browser pre-set
+    tool._playwright = FakePlaywright(FakeBrowser)
+    result = tool.execute(action="navigate", url="http://example.com")
+    assert not result.is_error
+    assert tool.launch_mode == "local"
+
+
+def test_docker_run_mode_workspace_falls_back_to_local():
+    run_ws = DockerWorkspace(mode="run", image="busybox", workdir="/workspace")
+    tool = BrowserTool(workspace=run_ws)
+    tool._playwright = FakePlaywright(FakeBrowser)
+    result = tool.execute(action="navigate", url="http://example.com")
+    assert not result.is_error
+    assert tool.launch_mode == "local"
+
+
+def test_tab_action_unsupported_fallback():
+    tool = BrowserTool()
+    result = tool._tab_action("teleport", {})
+    assert result.is_error
+    assert "unsupported browser action" in result.error
+
+
+def test_container_ip_returns_empty_on_failures(monkeypatch):
+    def raising_run(cmd, *a, **k):
+        raise OSError("no docker daemon")
+
+    monkeypatch.setattr(subprocess, "run", raising_run)
+    assert BrowserTool._container_ip("container-a") == ""
+    monkeypatch.setattr(
+        subprocess, "run", lambda cmd, *a, **k: FakeProc(returncode=1)
+    )
+    assert BrowserTool._container_ip("container-b") == ""
+
+
+def test_container_ip_trims_stdout(monkeypatch):
+    monkeypatch.setattr(
+        subprocess, "run", lambda cmd, *a, **k: FakeProc(stdout="10.0.0.5\n")
+    )
+    assert BrowserTool._container_ip("container-c") == "10.0.0.5"
+
+
+# --- recovery and exception hardening ----------------------------------------
+
+def test_execute_recovers_then_returns_recovery_error():
+    def exploding_factory():
+        browser = FakeBrowser()
+        browser.new_page = lambda: ExplodingPage(ValueError("boom"))
+        return browser
+
+    tool = BrowserTool()
+    tool._playwright = FakePlaywright(exploding_factory)
+    tool._browser = exploding_factory()  # live browser that always explodes
+    result = tool.execute(action="navigate", url="http://example.com")
+    assert result.is_error
+    assert "failed after recovery" in result.error
+    assert "boom" in result.error
+
+
+def test_execute_returns_error_when_recovery_fails():
+    def boom_factory():
+        raise RuntimeError("no browser binary")
+
+    tool = BrowserTool()
+    tool._playwright = FakePlaywright(boom_factory)
+    result = tool.execute(action="navigate", url="http://example.com")
+    assert result.is_error
+    assert "browser navigate failed" in result.error
+    assert "no browser binary" in result.error
+
+
+def test_ensure_browser_recovers_when_is_connected_raises():
+    tool = BrowserTool()
+    tool._playwright = FakePlaywright(FakeBrowser)
+    tool._browser = FlakyConnectedBrowser()
+    tool._pages = [FakePage()]
+    tool._active_index = 0
+    result = tool.execute(action="navigate", url="http://example.com")
+    assert not result.is_error
+    assert tool.launch_mode == "local"
+
+
+def test_ensure_active_page_drops_page_whose_is_closed_raises():
+    class RavenPage(FakePage):
+        def is_closed(self):
+            raise RuntimeError("closed boom")
+
+    tool = BrowserTool()
+    tool._playwright = FakePlaywright(FakeBrowser)
+    tool._browser = FakeBrowser()
+    dead = RavenPage()
+    tool._pages = [dead]
+    tool._active_index = 0
+    result = tool.execute(action="navigate", url="http://example.com")
+    assert not result.is_error
+    assert len(tool._pages) == 1
+    assert tool._pages[0] is not dead
+
+
+def test_teardown_browser_swallows_close_errors():
+    tool = BrowserTool()
+    tool._browser = CloseRaisingBrowser()
+    tool._pages = [FakePage()]
+    tool._teardown_browser()
+    assert tool._browser is None
+    assert tool._pages == []
+    assert tool._active_index == 0
+
+
+def test_close_swallows_browser_and_playwright_errors_and_context_manager():
+    tool = BrowserTool()
+    tool._playwright = RaisingPlaywright(FakeBrowser)
+    tool._browser = CloseRaisingBrowser()
+    tool.close()
+    assert tool._browser is None and tool._playwright is None
+
+    with BrowserTool() as entered:
+        assert entered is not None
+        entered.close()
+
+
+# --- interactive actions, handlers and validation ------------------------------
+
+def test_click_type_wait_for_selector_and_screenshot():
+    page = RecordingPage()
+    tool = BrowserTool()
+    tool._playwright = FakePlaywright(FakeBrowser)
+    tool._browser = FakeBrowser()
+    tool._pages = [page]
+    tool._active_index = 0
+
+    assert not tool.execute(action="click", selector="#go", timeout=1.5).is_error
+    assert page.clicked == [("#go", 1.5)]
+    assert not tool.execute(action="type", selector="#in", text="hi").is_error
+    assert page.filled == [("#in", "hi", None)]
+    assert not tool.execute(action="wait_for_selector", selector=".x").is_error
+    assert page.waited == [(".x", None)]
+    shot = tool.execute(action="screenshot")
+    assert not shot.is_error
+    assert shot.metadata["image_base64"] == base64.b64encode(b"IMG").decode()
+
+
+def test_handlers_record_console_network_and_downloads():
+    tool = BrowserTool()
+    tool._playwright = FakePlaywright(FakeBrowser)
+    tool._browser = FakeBrowser()
+    page = FakePage()
+    tool._attach_handlers(page)
+
+    class Msg:
+        type = "log"
+        text = "hello"
+
+    class Req:
+        url = "http://x/"
+        method = "GET"
+
+    class Resp:
+        request = Req()
+        status = 200
+
+    class Dl:
+        suggested_filename = "file.txt"
+
+    page._handlers["console"](Msg())
+    page._handlers["request"](Req())
+    page._handlers["response"](Resp())
+    page._handlers["download"](Dl())
+
+    assert tool.execute(action="get_console_logs").output == [
+        {"type": "log", "text": "hello"}
+    ]
+    network = tool.execute(action="get_network_requests").output
+    assert network[0]["url"] == "http://x/"
+    assert network[0]["method"] == "GET"
+    assert network[0]["status"] == 200
+    assert tool.execute(action="get_downloads").output == [{"filename": "file.txt"}]
+
+
+def test_download_handler_tolerates_missing_filename():
+    class BrokenDl:
+        @property
+        def suggested_filename(self):
+            raise RuntimeError("no filename")
+
+    tool = BrowserTool()
+    tool._playwright = FakePlaywright(FakeBrowser)
+    page = FakePage()
+    tool._attach_handlers(page)
+    page._handlers["download"](BrokenDl())
+    assert tool._downloads == [{"filename": ""}]
+
+
+def test_snapshot_tolerates_broken_page_accessors():
+    tool = BrowserTool()
+    tool._playwright = FakePlaywright(FakeBrowser)
+    tool._browser = FakeBrowser()
+    tool._pages = [BrokenSnapshotPage()]
+    tool._active_index = 0
+    snap = tool.execute(action="snapshot").output
+    assert snap == {"url": "", "title": "", "body_text": "", "truncated": False}
+
+
+def test_list_tabs_tolerates_broken_page():
+    tool = BrowserTool()
+    tool._playwright = FakePlaywright(FakeBrowser)
+    tool._browser = FakeBrowser()
+    tool._pages = [BrokenSnapshotPage(), FakePage(url="http://b")]
+    tool._active_index = 0
+    tabs = tool.execute(action="list_tabs").output
+    assert tabs[0] == {"index": 0, "url": "", "title": "", "active": True}
+    assert tabs[1]["url"] == "http://b"
+    assert tabs[1]["active"] is False
+
+
+def test_close_tab_errors_and_tolerates_close_failure():
+    tool = BrowserTool()
+    tool._playwright = FakePlaywright(FakeBrowser)
+    tool._pages = []
+    assert tool.execute(action="close_tab").is_error
+
+    # closing a page whose close() raises still succeeds and cleans up
+    tool2 = BrowserTool()
+    tool2._playwright = FakePlaywright(FakeBrowser)
+    tool2._browser = FakeBrowser()
+    tool2._pages = [CloseRaisingPage(), FakePage()]
+    tool2._active_index = 0
+    assert not tool2.execute(action="close_tab").is_error
+    assert len(tool2._pages) == 1
+    assert tool2._active_index == 0
+
+    # closing the last tab adjusts active_index back to the remaining tab
+    tool3 = BrowserTool()
+    tool3._playwright = FakePlaywright(FakeBrowser)
+    tool3._browser = FakeBrowser()
+    tool3._pages = [FakePage(url="http://a"), FakePage(url="http://b")]
+    tool3._active_index = 1
+    assert not tool3.execute(action="close_tab").is_error
+    assert len(tool3._pages) == 1
+    assert tool3._pages[0].url == "http://a"
+    assert tool3._active_index == 0
+
+
+# --- scroll, history navigation, get_text, press -----------------------------
+
+def _page_tool(page):
+    tool = BrowserTool()
+    tool._playwright = FakePlaywright(FakeBrowser)
+    tool._browser = FakeBrowser()
+    tool._pages = [page]
+    tool._active_index = 0
+    return tool
+
+
+def test_scroll_down_up_and_to_edges():
+    page = FakePage()
+    tool = _page_tool(page)
+
+    assert tool.execute(action="scroll", direction="down").output == "scrolled down 500px"
+    assert page.mouse.wheels == [(0, 500)]
+    assert tool.execute(action="scroll", direction="up", pixels=200).output == "scrolled up 200px"
+    assert page.mouse.wheels == [(0, 500), (0, -200)]
+    assert tool.execute(action="scroll", direction="top").output == "scrolled to top"
+    assert tool.execute(action="scroll", direction="bottom").output == "scrolled to bottom"
+    assert page.evaluated == [
+        "window.scrollTo(0, 0)",
+        "window.scrollTo(0, document.body.scrollHeight)",
+    ]
+
+
+def test_scroll_defaults_and_rejects_bad_input():
+    page = FakePage()
+    tool = _page_tool(page)
+    bad = tool.execute(action="scroll", direction="sideways")
+    assert bad.is_error
+    assert "direction" in bad.error
+    bad_pixels = tool.execute(action="scroll", direction="down", pixels=0)
+    assert bad_pixels.is_error
+    assert "pixels" in bad_pixels.error
+    # a scroll with no direction defaults to down (input errors triggered a
+    # recovery that swapped in a fresh page, so assert on the live page)
+    assert tool.execute(action="scroll").output == "scrolled down 500px"
+    assert tool._pages[0].mouse.wheels == [(0, 500)]
+
+
+def test_back_forward_reload():
+    page = FakePage()
+    tool = _page_tool(page)
+    assert tool.execute(action="back").output == "navigated back"
+    assert page.go_backs == 1
+    assert tool.execute(action="forward").output == "navigated forward"
+    assert page.go_forwards == 1
+    assert tool.execute(action="reload").output == "page reloaded"
+    assert page.reloads == 1
+
+
+def test_get_text_returns_selector_content():
+    page = FakePage()
+    tool = _page_tool(page)
+    result = tool.execute(action="get_text", selector="#price")
+    assert not result.is_error
+    assert result.output == "Hello page body content"
+
+
+def test_press_key_and_validation():
+    page = FakePage()
+    tool = _page_tool(page)
+    assert tool.execute(action="press", key="Enter").output == "pressed Enter"
+    assert page.keyboard.pressed == ["Enter"]
+    assert tool.execute(action="press").is_error
+
+
+def test_unsupported_action_returns_error():
+    tool = BrowserTool()
+    tool._playwright = FakePlaywright(FakeBrowser)
+    result = tool.execute(action="warp")
+    assert result.is_error
+    assert "unsupported browser action" in result.error
+
+
+def test_parameter_validation_helpers():
+    tool = BrowserTool()
+    with pytest.raises(ValueError, match="url must be a non-empty string"):
+        tool._required_string({}, "url")
+    with pytest.raises(ValueError, match="url must be a non-empty string"):
+        tool._required_string({"url": 5}, "url")
+    assert tool._timeout({}) is None
+    assert tool._timeout({"timeout": 2.5}) == 2.5
+    with pytest.raises(ValueError, match="timeout must be a non-negative number"):
+        tool._timeout({"timeout": -1})
+    with pytest.raises(ValueError, match="timeout must be a non-negative number"):
+        tool._timeout({"timeout": "4"})
+
+
+def test_validation_errors_flow_through_execute():
+    tool = BrowserTool()
+    tool._playwright = FakePlaywright(FakeBrowser)
+    missing = tool.execute(action="navigate")
+    assert missing.is_error
+    assert "url must be a non-empty string" in missing.error
+    bad_timeout = tool.execute(action="click", selector="#go", timeout=-1)
+    assert bad_timeout.is_error
+    assert "timeout must be a non-negative number" in bad_timeout.error
 
 
 def test_recovery_when_browser_disconnected():

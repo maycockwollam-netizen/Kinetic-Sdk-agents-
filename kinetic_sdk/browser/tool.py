@@ -47,11 +47,17 @@ class BrowserTool(Tool):
                 "navigate", "click", "type", "screenshot", "snapshot",
                 "get_console_logs", "get_network_requests", "wait_for_selector",
                 "new_tab", "close_tab", "switch_tab", "list_tabs",
-                "get_downloads",
+                "get_downloads", "scroll", "back", "forward", "reload",
+                "get_text", "press",
             ]},
             "url": {"type": "string"},
             "selector": {"type": "string"},
             "text": {"type": "string"},
+            "key": {"type": "string", "description": "Keyboard key to press, e.g. Enter, Tab, Escape."},
+            "direction": {"type": "string", "enum": ["up", "down", "top", "bottom"],
+                          "description": "Scroll direction; up/down use the pixels step, top/bottom jump to the page edges."},
+            "pixels": {"type": "integer", "minimum": 1,
+                       "description": "Scroll step in CSS pixels for up/down (default 500)."},
             "index": {"type": "integer", "minimum": 0},
             "timeout": {"type": "number", "minimum": 0},
             "max_chars": {"type": "integer", "minimum": 0, "description": "Optional cap on a snapshot's body_text."},
@@ -314,7 +320,45 @@ class BrowserTool(Tool):
                 self._required_string(params, "selector"), timeout=self._timeout(params)
             )
             return ToolResult(output="selector found")
+        if action == "scroll":
+            return self._scroll(page, params)
+        if action == "back":
+            page.go_back()
+            return ToolResult(output="navigated back")
+        if action == "forward":
+            page.go_forward()
+            return ToolResult(output="navigated forward")
+        if action == "reload":
+            page.reload()
+            return ToolResult(output="page reloaded")
+        if action == "get_text":
+            return ToolResult(
+                output=page.inner_text(self._required_string(params, "selector"))
+            )
+        if action == "press":
+            key = self._required_string(params, "key")
+            page.keyboard.press(key)
+            return ToolResult(output=f"pressed {key}")
         return ToolResult(error=f"unsupported browser action: {action!r}")
+
+    def _scroll(self, page: Any, params: dict[str, Any]) -> ToolResult:
+        direction = params.get("direction", "down")
+        if direction not in ("up", "down", "top", "bottom"):
+            raise ValueError("direction must be one of up/down/top/bottom")
+        if direction == "top":
+            page.evaluate("window.scrollTo(0, 0)")
+            return ToolResult(output="scrolled to top")
+        if direction == "bottom":
+            page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
+            return ToolResult(output="scrolled to bottom")
+        pixels = params.get("pixels")
+        if pixels is None:
+            pixels = 500
+        if not isinstance(pixels, (int, float)) or isinstance(pixels, bool) or pixels <= 0:
+            raise ValueError("pixels must be a positive number")
+        delta = int(pixels) if direction == "down" else -int(pixels)
+        page.mouse.wheel(0, delta)
+        return ToolResult(output=f"scrolled {direction} {abs(delta)}px")
 
     def _snapshot(self, page: Any, params: dict[str, Any]) -> ToolResult:
         """A readable text snapshot of the active page (URL + title + body)."""
