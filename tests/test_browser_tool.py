@@ -8,7 +8,9 @@ from pathlib import Path
 import pytest
 
 from kinetic_sdk.browser import BrowserTool
+from kinetic_sdk.llm.client import LLMResponse
 from kinetic_sdk.secret import SecretValue
+from kinetic_sdk.testing import MockLLMClient
 from kinetic_sdk.workspace.base import CommandResult, WorkspaceBase
 from kinetic_sdk.workspace.docker_workspace import DockerWorkspace
 from kinetic_sdk.workspace.manager import LocalWorkspace
@@ -1358,3 +1360,56 @@ def test_session_accepts_secret_value_key(tmp_path):
     r = tool.execute(action="persist_session", name="s.bin")
     assert not r.is_error
     assert (tmp_path / "s.bin").exists()
+# --- vision (describe_page) ---------------------------------------------------
+
+def _vision_tool(page, vision_llm):
+    tool = BrowserTool(vision_llm=vision_llm)
+    tool._playwright = FakePlaywright(FakeBrowser)
+    tool._browser = FakeBrowser()
+    tool._pages = [page]
+    tool._active_index = 0
+    return tool
+
+
+def test_describe_page_sends_screenshot_to_vision_llm():
+    seen = {}
+
+    def vision(messages, tools, system):
+        seen["messages"] = messages
+        seen["system"] = system
+        return LLMResponse(content="A login form with username, password and Submit")
+
+    tool = _vision_tool(FakePage(), MockLLMClient([vision]))
+    result = tool.execute(action="describe_page", task="What is on this page?")
+    assert not result.is_error
+    assert result.output == "A login form with username, password and Submit"
+
+    blocks = seen["messages"][0]["content"]
+    assert isinstance(blocks, list)
+    assert blocks[0] == {"type": "text", "text": "What is on this page?"}
+    image = blocks[1]
+    assert image["type"] == "image"
+    assert image["source"]["media_type"] == "image/png"
+    assert image["source"]["data"]  # base64 encoded screenshot
+    assert "visual observer" in seen["system"]
+
+
+def test_describe_page_requires_vision_llm():
+    tool = BrowserTool()
+    tool._playwright = FakePlaywright(FakeBrowser)
+    tool._browser = FakeBrowser()
+    tool._pages = [FakePage()]
+    tool._active_index = 0
+    result = tool.execute(action="describe_page", task="x")
+    assert result.is_error
+    assert "no vision_llm" in result.error
+
+
+def test_describe_page_vision_model_error():
+    def boom(messages, tools, system):
+        raise RuntimeError("rate limited")
+
+    tool = _vision_tool(FakePage(), MockLLMClient([boom]))
+    result = tool.execute(action="describe_page", task="x")
+    assert result.is_error
+    assert "vision model failed" in result.error

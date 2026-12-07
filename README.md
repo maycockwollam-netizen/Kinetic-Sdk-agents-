@@ -153,7 +153,8 @@ python -m playwright install chromium
 Actions: `navigate`, `click`, `type`, `scroll`, `press`, `hover`,
 `select_option`, `back`, `forward`, `reload`, `get_text`, `wait`,
 `wait_for_navigation`, `evaluate`, `network_block`, `screenshot`,
-`snapshot`, `get_accessibility_tree`, `wait_for_selector`,
+`snapshot`, `get_accessibility_tree`, `describe_page` (ask a configured
+vision LLM to read a screenshot), `wait_for_selector`,
 `get_console_logs`, `get_network_requests`, `export_har`, `get_storage_state`,
 `set_cookies`, `persist_session`, `load_session` (encrypted session
 persistence via the optional `[crypto]` extra — Fernet, key from a secret
@@ -167,6 +168,11 @@ the network (a coarse denylist — page content is untrusted). `network_block`
 aborts requests matching the given URL globs. `get_storage_state` /
 `set_cookies` round-trip cookies/session state in memory (the SDK never
 writes cookies to disk).
+
+`describe_page` reads the current screenshot with a **vision-capable
+`LLMClient`** (pass it via `BrowserTool(vision_llm=...)`) and answers your
+`task` — the SDK's client translation already forwards base64 image blocks
+to providers, so any multimodal model works.
 
 Interactive actions (`click`, `type`, `hover`, `select_option`) are
 **self-healing**: on a transient timeout/selector-not-found they re-wait with

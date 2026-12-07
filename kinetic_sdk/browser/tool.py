@@ -13,6 +13,8 @@ from datetime import datetime, timezone
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
+from kinetic_sdk.conversation.state import ConversationState
+from kinetic_sdk.llm.client import LLMClient
 from kinetic_sdk.secret.value import SecretValue
 from kinetic_sdk.tool.base import Tool, ToolResult
 from kinetic_sdk.workspace.base import WorkspaceBase, WorkspaceError
@@ -43,6 +45,14 @@ _DEFAULT_SNAPSHOT_CHARS = 8_000
 #: Default cap on the serialised accessibility tree (bigger than ``snapshot``
 #: because the tree is the semantic view agents actually act on).
 _DEFAULT_AXTREE_CHARS = 30_000
+
+#: System prompt used when ``describe_page`` asks the vision model to read a
+#: screenshot. Kept short; the caller's ``task`` carries the actual question.
+_VISION_SYSTEM = (
+    "You are a visual observer for a browser agent. Describe the page layout "
+    "and UI elements precisely and concisely from the provided screenshot, "
+    "focusing on what the agent needs to act on. State uncertainty, don't invent."
+)
 
 #: Default number of self-healing retries for interactive actions.
 _DEFAULT_RETRIES = 3
@@ -86,10 +96,12 @@ class BrowserTool(Tool):
                 "wait_for_navigation", "save_download_to_workspace",
                 "evaluate", "network_block", "get_storage_state", "set_cookies",
                 "get_accessibility_tree", "export_har", "persist_session", "load_session",
+                "describe_page",
             ]},
             "url": {"type": "string"},
             "selector": {"type": "string"},
             "text": {"type": "string"},
+            "task": {"type": "string", "description": "Natural-language question for describe_page to answer from the screenshot."},
             "value": {"type": "string", "description": "Option value to select for select_option."},
             "key": {"type": "string", "description": "Keyboard key to press, e.g. Enter, Tab, Escape."},
             "name": {"type": "string", "description": "Download filename (as listed by get_downloads) to save into the workspace."},
@@ -117,11 +129,16 @@ class BrowserTool(Tool):
         workspace: WorkspaceBase | None = None,
         *,
         encryption_key: SecretValue | str | bytes | None = None,
+        vision_llm: LLMClient | None = None,
     ) -> None:
         self.workspace = workspace
         #: Fernet key for ``persist_session`` / ``load_session``. The caller
         #: sources it from a secret registry; the SDK never stores it to disk.
         self._encryption_key = encryption_key
+        #: Optional vision-capable ``LLMClient`` used by ``describe_page`` to
+        #: read a screenshot. The SDK's client translation already forwards
+        #: base64 image blocks to providers, so any multimodal model works.
+        self._vision_llm = vision_llm
         self._playwright: Any = None
         self._browser: Any = None
         self._pages: list[Any] = []
@@ -568,6 +585,8 @@ class BrowserTool(Tool):
             return self._persist_session(page, params)
         if action == "load_session":
             return self._load_session(page, params)
+        if action == "describe_page":
+            return self._describe_page(page, params)
         return ToolResult(error=f"unsupported browser action: {action!r}")
 
     def _evaluate(self, page: Any, params: dict[str, Any]) -> ToolResult:
@@ -697,6 +716,27 @@ class BrowserTool(Tool):
         if cookies:
             page.context.add_cookies(cookies)
         return ToolResult(output=f"restored {len(cookies)} cookie(s) from {name}")
+
+    def _describe_page(self, page: Any, params: dict[str, Any]) -> ToolResult:
+        """Ask the configured vision model to read a screenshot and answer *task*."""
+        task = self._required_string(params, "task")
+        if self._vision_llm is None:
+            return ToolResult(
+                error="no vision_llm configured; pass vision_llm= to BrowserTool"
+            )
+        try:
+            image = page.screenshot(type="png")
+        except Exception as exc:
+            return ToolResult(error=f"failed to capture screenshot: {exc}")
+        state = ConversationState()
+        state.add_user_message_with_image(
+            task, base64.b64encode(image).decode("ascii"), "image/png"
+        )
+        try:
+            response = self._vision_llm.chat(state.messages, system=_VISION_SYSTEM)
+        except Exception as exc:
+            return ToolResult(error=f"vision model failed: {exc}")
+        return ToolResult(output=response.content or "(model returned no description)")
 
     def _scroll(self, page: Any, params: dict[str, Any]) -> ToolResult:
         direction = params.get("direction", "down")
