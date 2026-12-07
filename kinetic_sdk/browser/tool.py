@@ -42,6 +42,38 @@ class SandboxMode(enum.Enum):
 
 
 @dataclass
+class DownloadPolicy:
+    """Take-it-or-leave-it rules for browser downloads.
+
+    Downloads are **never** written to the host: they exist only as Playwright
+    temp objects and can be copied into the workspace via
+    ``save_download_to_workspace`` (which enforces ``workspace.resolve``
+    containment). This policy filters which downloads are accepted and what
+    size may be saved. Downloaded files are never executed.
+    """
+
+    #: If set, only these (lower-cased, dot-leading) extensions are allowed.
+    allowed_extensions: tuple[str, ...] | None = None
+    deny_extensions: tuple[str, ...] = ()
+    #: Max bytes that may be written into the workspace; None = unlimited.
+    max_size_bytes: int | None = None
+    #: Cap on tracked download objects (protects memory / temp files).
+    max_files: int = 20
+
+    def classify(self, filename: str) -> tuple[bool, str]:
+        """Return ``(allowed, reason)`` for a suggested download name."""
+        base = os.path.basename(filename)
+        if base != filename or ".." in filename or filename.startswith(("/", "\\")):
+            return False, "unsafe filename (traversal or path separator)"
+        ext = os.path.splitext(base)[1].lower()
+        if self.allowed_extensions is not None and ext not in self.allowed_extensions:
+            return False, f"extension {ext or '(none)'} not in allowed set"
+        if ext in self.deny_extensions:
+            return False, f"extension {ext} is denied"
+        return True, ""
+
+
+@dataclass
 class _Tab:
     """Per-tab state: the live page plus observation/SoM metadata.
 
@@ -255,8 +287,10 @@ class BrowserTool(Tool):
         encryption_key: SecretValue | str | bytes | None = None,
         vision_llm: LLMClient | None = None,
         sandbox_mode: SandboxMode | str = SandboxMode.PREFERRED,
+        download_policy: DownloadPolicy | None = None,
     ) -> None:
         self.workspace = workspace
+        self.download_policy = download_policy or DownloadPolicy()
         #: Fernet key for ``persist_session`` / ``load_session``. The caller
         #: sources it from a secret registry; the SDK never stores it to disk.
         self._encryption_key = encryption_key
@@ -283,7 +317,7 @@ class BrowserTool(Tool):
         self._request_started_wall: "weakref.WeakKeyDictionary[Any, float]" = weakref.WeakKeyDictionary()
         #: Raw per-request data accumulated for the ``export_har`` action.
         self._har_raw: list[dict[str, Any]] = []
-        self._downloads: list[dict[str, str]] = []
+        self._downloads: list[dict[str, Any]] = []
         #: Parallel to ``_downloads``: the Playwright download objects, held so
         #: ``save_download_to_workspace`` can stream them into the workspace.
         self._download_objects: list[Any] = []
@@ -312,6 +346,16 @@ class BrowserTool(Tool):
                 self._playwright.stop()
             except Exception:
                 pass
+        # Best-effort cleanup of Playwright temp download files (never host writes).
+        for download in self._download_objects:
+            try:
+                path = download.path()
+                if path and os.path.exists(path):
+                    os.remove(path)
+            except Exception:
+                pass
+        self._downloads = []
+        self._download_objects = []
         self._tabs = []
         self._active_index = 0
         self._browser = self._playwright = None
@@ -467,7 +511,17 @@ class BrowserTool(Tool):
         page.on("request", self._record_request_start)
         page.on("response", self._record_response)
         page.on("download", self._record_download)
+        page.on("popup", self._on_popup)
         self._attach_routing(page)
+
+    def _on_popup(self, popup: Any) -> None:
+        """A page the active page opened (window.open): own tab, own state.
+
+        Each popup gets its own :class:`_Tab` (its own URL/SoM) so it is
+        isolated from the opener — never merged into the opener's state.
+        """
+        self._attach_handlers(popup)
+        self._tabs.append(_Tab(page=popup))
 
     def _attach_routing(self, page: Any) -> None:
         """Wire the ``network_block`` route handler onto *page* if blocking is on."""
@@ -602,12 +656,27 @@ class BrowserTool(Tool):
                     return -1
         return -1
 
+    @staticmethod
+    def _download_size(download: Any) -> int | None:
+        try:
+            path = download.path()
+            return os.path.getsize(path) if path else None
+        except Exception:
+            return None
+
     def _record_download(self, download: Any) -> None:
         try:
             filename = download.suggested_filename
         except Exception:
             filename = ""
-        self._downloads.append({"filename": filename})
+        allowed, reason = self.download_policy.classify(filename)
+        if len(self._download_objects) >= self.download_policy.max_files:
+            # cap temp-file retention: drop the oldest to bound memory/disk
+            self._downloads.pop(0)
+            self._download_objects.pop(0)
+        self._downloads.append(
+            {"filename": filename, "allowed": allowed, "reason": reason or None}
+        )
         self._download_objects.append(download)
 
     # -- action dispatch -----------------------------------------------------
@@ -618,27 +687,61 @@ class BrowserTool(Tool):
         Configuration/validation errors (:class:`ValueError`) are returned
         immediately — relaunching the browser cannot fix a bad argument and
         would only waste time and mask the real problem.
+
+        Every result is stamped with observability metadata (``action_id``,
+        ``tab_id``, ``action_type``, ``started_at``, ``duration_ms``,
+        ``status``, ``error_category``) so callers/tracers can correlate. No
+        secrets, cookies or auth data are included.
         """
+        started_at = time.time()
+        action_id = str(uuid.uuid4())
+        result: ToolResult
         try:
-            return self._execute_once(action, params)
+            result = self._execute_once(action, params)
         except ImportError:
             raise
         except ValueError as exc:
-            return ToolResult(
+            result = ToolResult(
                 error=f"browser {action} failed: {type(exc).__name__}: {exc}"
             )
         except Exception as exc:
             if self._recover():
                 try:
-                    return self._execute_once(action, params)
+                    result = self._execute_once(action, params)
                 except Exception as exc2:
-                    return ToolResult(
+                    result = ToolResult(
                         error=f"browser {action} failed after recovery: "
                               f"{type(exc2).__name__}: {exc2}"
                     )
-            return ToolResult(
-                error=f"browser {action} failed: {type(exc).__name__}: {exc}"
-            )
+            else:
+                result = ToolResult(
+                    error=f"browser {action} failed: {type(exc).__name__}: {exc}"
+                )
+        meta: dict[str, Any] = {}
+        meta["action_id"] = action_id
+        meta["action_type"] = action
+        meta["tab_id"] = self._active_index if self._tabs else None
+        meta["started_at"] = datetime.fromtimestamp(started_at, timezone.utc).isoformat()
+        meta["duration_ms"] = round((time.time() - started_at) * 1000, 2)
+        meta["status"] = "error" if result.is_error else "ok"
+        meta["error_category"] = self._error_category(result.error) if result.error else None
+        result.metadata = {**meta, **result.metadata}
+        return result
+
+    @staticmethod
+    def _error_category(error: str) -> str:
+        lowered = error.lower()
+        if "timeout" in lowered:
+            return "timeout"
+        if "navigation blocked" in lowered or "not reachable" in lowered:
+            return "policy"
+        if "does not exist" in lowered or "no such" in lowered:
+            return "not_found"
+        if "must be" in lowered and "failed" in lowered:
+            return "validation"
+        if "vision model" in lowered or "invalid json" in lowered or "ground" in lowered:
+            return "vision"
+        return "unknown"
 
     def _recover(self) -> bool:
         self._teardown_browser()
@@ -835,8 +938,20 @@ class BrowserTool(Tool):
             return ToolResult(
                 error=f"no download named {name!r}; list downloads first with get_downloads"
             )
+        meta = self._downloads[matched]
+        if meta.get("allowed") is False:
+            return ToolResult(
+                error=f"download blocked by policy: {meta.get('reason') or 'not allowed'}"
+            )
         if self.workspace is None:
             return ToolResult(error="no workspace configured; cannot save downloads")
+        size = self._download_size(self._download_objects[matched])
+        if size is not None and self.download_policy.max_size_bytes is not None \
+                and size > self.download_policy.max_size_bytes:
+            return ToolResult(
+                error=f"download too large: {size} bytes exceeds "
+                      f"{self.download_policy.max_size_bytes} byte limit"
+            )
         try:
             host_path = self.workspace.resolve(name)
         except (WorkspaceError, ValueError) as exc:
@@ -1078,10 +1193,17 @@ class BrowserTool(Tool):
 
     @staticmethod
     def _validate_navigation(url: str) -> str | None:
-        """Return an error message when *url* must not be navigated to, else None."""
+        """Return an error message when *url* must not be navigated to, else None.
+
+        Allows ``http``/``https`` (private/link-local hosts still blocked) and
+        ``file`` (an operator-chosen local file, e.g. a test fixture); blocks
+        code-executing schemes like ``javascript:``/``data:``.
+        """
         parsed = urlparse(url)
-        if parsed.scheme not in ("http", "https"):
-            return f"navigation blocked: scheme {parsed.scheme!r} is not allowed (http/https only)"
+        if parsed.scheme not in ("http", "https", "file"):
+            return f"navigation blocked: scheme {parsed.scheme!r} is not allowed (http/https/file only)"
+        if parsed.scheme == "file":
+            return None
         host = parsed.hostname
         if host is None:
             return "navigation blocked: URL has no host"
