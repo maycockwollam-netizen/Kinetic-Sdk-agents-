@@ -261,6 +261,37 @@ The route handler is O(1) per request (scheme/domain/IP-string checks, no DNS
 in the hot path) and allowed requests only bump a counter, so interception
 keeps a low constant overhead per request.
 
+### Controlled egress proxy (connection-level enforcement)
+
+To close the DNS-rebinding gap at the **connection** layer (the URL-level
+`page.route` boundary cannot stop Chromium resolving a hostname to a private IP
+at connect time), pass a `kinetic_sdk.browser.egress.ControlledEgressProxy` and
+`BrowserTool(egress_proxy=...)`:
+
+- The proxy is the single place the actual TCP connection is opened: Chromium
+  sends `CONNECT` (TLS) / absolute-form HTTP through it; the proxy resolves
+  the hostname itself, validates **all** resolved IPv4+IPv6 addresses against
+  the `NetworkPolicy` (refusing private/loopback/link-local/metadata and
+  **mixed public/private** answers), and only connects to the validated peer.
+- **Fail closed**: a proxy that cannot start, is not ready, or a DNS/IP
+  validation failure aborts the connection/launch — there is no direct-network
+  fallback. The proxy is resolved **before** Playwright is even started.
+- **TLS is preserved**: CONNECT relays raw bytes — no MITM, no fake CA, no
+  weakening of certificate verification.
+- With a proxy configured, the URL-level `page.route` interception is disabled
+  (Playwright cannot deliver responses through an HTTP proxy); top-level
+  `navigate` still applies `_validate_navigation` before `goto`.
+
+**Evidence & limitations** (honest):
+- Connection-level enforcement unit-tested (resolver, private/IPv6/metadata,
+  mixed/DNS-fail closed, connect reject) and verified against **real Chromium
+  over a CONNECT TLS tunnel** (peer IP recorded). Each integration test passes
+  individually.
+- Absolute-form **plain-HTTP** through the proxy works at the socket level but
+  has a Chromium keep-alive edge case; the security-critical HTTPS/CONNECT path
+  is the verified flow. Docker CDP is not verified (no daemon); OTel exporter
+  not wired (in-memory events only).
+
 ### Downloads & observability
 
 - **Download policy** (`BrowserTool(download_policy=DownloadPolicy(...))`):
