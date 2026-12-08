@@ -5,8 +5,10 @@ behaviour. They enforce the repository's engine-boundary rules, frozen in
 ``tests/data/architecture_baseline.json``:
 
 * ``test_no_new_circular_dependencies`` — the set of circular components
-  (strongly connected components) between top-level packages must not grow.
-  Removing a cycle is celebrated; the dataset is a *maximum*, not a contract.
+  (strongly connected components) on the **import-time** graph (top-level
+  import statements only) must not grow. Deferred/typing-only imports do not
+  create rings and are excluded. Removing a cycle is celebrated; the dataset
+  is a *maximum*, not a contract.
 * ``test_no_new_cross_engine_internal_imports`` — the set of files importing
   another package's internal submodule is frozen to the recorded baseline.
   Removing coupling (shrinking the set) is encouraged.
@@ -50,7 +52,7 @@ def _baseline_scc_set() -> set[frozenset[str]]:
 
 
 def test_no_new_circular_dependencies():
-    edges, _ = gov.build_graph()
+    edges = gov.build_runtime_graph()  # import-time (top-level) edges only
     current = _current_scc_set(edges)
     known = _baseline_scc_set()
     new_cycles = current - known

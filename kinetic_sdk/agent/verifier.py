@@ -1,23 +1,44 @@
-"""Ready-made LLM-backed answer verifier for the agent's verification loop.
+"""Answer verification for the agent's verification loop.
 
-``AnswerVerifier`` (``agent/planning.py``) is the protocol SDK users implement
-to check a proposed final answer; the agent's verification loop turns a
-rejection into an in-context correction round (bounded by
-``max_verification_retries``) and a stuck rejection into
-:class:`AnswerNotVerifiedError`. Until now no implementation shipped, so the
-loop was unusable out of the box.
+This module is the single home of answer verification:
 
-:class:`LLMAnswerVerifier` fills that gap: it asks a SEPARATE judge model
-(never the agent's actor model) whether the answer satisfies the task, and
-returns an accepted/rejected verdict whose ``feedback`` feeds the existing
-correction loop. The task/answer/plan are redacted before they leave the SDK.
+* :class:`AnswerVerifier` — the protocol SDK users implement to check a
+  proposed final answer.
+* :class:`LLMAnswerVerifier` — the shipped, ready-made implementation: it asks
+  a SEPARATE judge model (never the agent's actor model) whether the answer
+  satisfies the task, and returns an accepted/rejected
+  :class:`VerificationResult` whose ``feedback`` feeds the correction loop.
+
+The agent's verification loop turns a rejection into an in-context correction
+round (bounded by ``max_verification_retries``) and a stuck rejection into
+:class:`AnswerNotVerifiedError`. The task/answer/plan are redacted before they
+leave the SDK.
 """
 
 from __future__ import annotations
 
-from kinetic_sdk.agent.planning import Plan, VerificationResult
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Protocol
+
 from kinetic_sdk.llm.client import LLMClient
 from kinetic_sdk.security.redact import redact_value
+
+if TYPE_CHECKING:
+    from kinetic_sdk.agent.planning import Plan
+
+
+@dataclass(frozen=True)
+class VerificationResult:
+    """A verdict returned after the executor proposes a final answer."""
+
+    accepted: bool
+    feedback: str = ""
+
+
+class AnswerVerifier(Protocol):
+    """Check whether a final answer satisfies the task and available plan."""
+
+    def verify(self, task: str, answer: str, plan: Plan | None) -> VerificationResult: ...
 
 _VERIFY_PROMPT = (
     "You are a strict answer verifier. Decide whether the assistant's answer "

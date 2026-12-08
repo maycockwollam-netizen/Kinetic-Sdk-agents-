@@ -15,6 +15,16 @@ from enum import Enum
 from typing import Any
 
 
+def tool_is_idempotent(tool: Any) -> bool:
+    """Advisory idempotency of a tool (``tool.idempotent``, default ``True``).
+
+    Tools that mutate state (git push, file writes, terminal commands, ...)
+    should set ``idempotent = False`` so they are never silently re-run on a
+    transient failure.
+    """
+    return bool(getattr(tool, "idempotent", True))
+
+
 class ToolFailureCategory(str, Enum):
     """How the agent can safely recover from a failed tool invocation."""
 

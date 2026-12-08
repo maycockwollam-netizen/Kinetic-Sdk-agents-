@@ -15,11 +15,13 @@ import threading
 import uuid
 from datetime import datetime
 from pathlib import Path
-from typing import Any, TextIO
+from typing import TYPE_CHECKING, Any, TextIO
 
 from kinetic_sdk.security.policy import PermissionDecision
 from kinetic_sdk.security.redact import redact_value
-from kinetic_sdk.tool.base import ToolResult
+
+if TYPE_CHECKING:
+    from kinetic_sdk.tool.base import ToolResult
 
 
 class AuditLogger:

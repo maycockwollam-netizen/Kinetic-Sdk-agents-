@@ -12,6 +12,10 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
+# Answer verification (the protocol + verdict) lives in agent/verifier.py;
+# re-exported here for backward compatibility.
+from kinetic_sdk.agent.verifier import AnswerVerifier, VerificationResult  # noqa: F401
+
 
 @dataclass(frozen=True)
 class Plan:
@@ -42,24 +46,10 @@ class Plan:
         )
 
 
-@dataclass(frozen=True)
-class VerificationResult:
-    """A verdict returned after the executor proposes a final answer."""
-
-    accepted: bool
-    feedback: str = ""
-
-
 class PlanStrategy(Protocol):
     """Build a plan before the agent begins its ordinary execution loop."""
 
     def create_plan(self, task: str, tools: list[dict[str, Any]]) -> Plan: ...
-
-
-class AnswerVerifier(Protocol):
-    """Check whether a final answer satisfies the task and available plan."""
-
-    def verify(self, task: str, answer: str, plan: Plan | None) -> VerificationResult: ...
 
 
 class StaticPlanStrategy:

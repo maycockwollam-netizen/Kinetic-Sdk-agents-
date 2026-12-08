@@ -21,6 +21,7 @@ from dataclasses import dataclass
 from typing import Any, Callable
 
 from kinetic_sdk.llm.client import _is_retryable
+from kinetic_sdk.tool.base import tool_is_idempotent  # noqa: F401  (re-export for backward compat)
 
 Rng = Callable[[float, float], float]
 
@@ -83,11 +84,6 @@ def should_retry_tool(
     if not idempotent:
         return RetryDecision(False, "non-idempotent tool must not be auto-retried")
     return RetryDecision(True, "transient and idempotent — retrying")
-
-
-def tool_is_idempotent(tool: Any) -> bool:
-    """Advisory idempotency of a :class:`~kinetic_sdk.tool.base.Tool`."""
-    return bool(getattr(tool, "idempotent", True))
 
 
 def max_retries_for_tool(tool: Any, default: int = 2) -> int:

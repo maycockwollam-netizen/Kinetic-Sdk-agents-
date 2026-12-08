@@ -49,11 +49,49 @@ def file_level(path: Path) -> str:
     return ".".join(parts) or "kinetic_sdk"
 
 
+def _iter_top_level_imports(path: Path):
+    """Yield imported kinetic_sdk top-modules from TOP-LEVEL import statements.
+
+    Only imports directly in the module body count as *runtime* edges: they
+    execute at import time and can therefore form circular-dependency rings.
+    Imports inside functions/``if TYPE_CHECKING``/methods are lazy or typed-only
+    and cannot cause an ``ImportError`` cycle.
+    """
+    tree = ast.parse(path.read_text())
+    for node in tree.body:
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                parts = alias.name.split(".")
+                if parts[0] == "kinetic_sdk":
+                    yield parts[1] if len(parts) > 1 else "<root>"
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            parts = node.module.split(".")
+            if parts[0] == "kinetic_sdk":
+                yield parts[1] if len(parts) > 1 else "<root>"
+
+
+def build_runtime_graph() -> dict[str, set[str]]:
+    """Top-module edges from top-level (import-time) statements only."""
+    edges: dict[str, set[str]] = defaultdict(set)
+    for path in sorted(SDK_DIR.rglob("*.py")):
+        if "__pycache__" in str(path):
+            continue
+        try:
+            targets = list(_iter_top_level_imports(path))
+        except SyntaxError:
+            continue
+        src = top_module(path)
+        edges[src].update(targets)
+    return dict(edges)
+
+
 def build_graph() -> tuple[dict[str, set[str]], set[str]]:
     """Return (top-module edges, cross-engine internal import strings).
 
     Edge keys/values are top-module names; the cross set holds strings of the
-    form ``"<src_file> -> kinetic_sdk.<target_module>"``.
+    form ``"<src_file> -> kinetic_sdk.<target_module>"``. The edge matrix here
+    counts ALL imports (including lazy/typing-only ones) for coupling analysis;
+    cycle detection uses :func:`build_runtime_graph` instead.
     """
     edges: dict[str, set[str]] = defaultdict(set)
     cross: set[str] = set()
@@ -175,9 +213,9 @@ def collect_public_api() -> dict[str, list[str]]:
 
 
 def snapshot() -> dict[str, Any]:
-    edges, cross = build_graph()
+    _, cross = build_graph()
     return {
-        "sccs": find_sccs(edges),
+        "sccs": find_sccs(build_runtime_graph()),
         "cross_engine_internal_imports": sorted(cross),
         "public_api": collect_public_api(),
     }
