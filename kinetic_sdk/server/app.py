@@ -77,13 +77,16 @@ import uuid
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Callable, Iterable
+from typing import Any, Callable
 
 from kinetic_sdk.agent.agent import Agent
 from kinetic_sdk.conversation.store import (
     ConversationStoreError,
     JsonFileConversationStore,
 )
+from kinetic_sdk.server.runs import RunRecord
+from kinetic_sdk.server.settings import ServerSettings
+from kinetic_sdk.server.static import content_type, resolve_static_path
 from kinetic_sdk.workspace.base import WorkspaceBase, WorkspaceError
 
 logger = logging.getLogger(__name__)
@@ -97,84 +100,6 @@ MAX_WS_PAYLOAD_BYTES = 8 * 1024 * 1024
 
 #: Hard cap on a feedback comment (characters).
 MAX_FEEDBACK_COMMENT = 2000
-
-#: Content types for static files served from ``static_dir``.
-_MIME_TYPES = {
-    ".html": "text/html; charset=utf-8",
-    ".js": "text/javascript; charset=utf-8",
-    ".mjs": "text/javascript; charset=utf-8",
-    ".css": "text/css; charset=utf-8",
-    ".json": "application/json; charset=utf-8",
-    ".svg": "image/svg+xml",
-    ".png": "image/png",
-    ".jpg": "image/jpeg",
-    ".jpeg": "image/jpeg",
-    ".gif": "image/gif",
-    ".ico": "image/x-icon",
-    ".webp": "image/webp",
-    ".woff": "font/woff",
-    ".woff2": "font/woff2",
-    ".ttf": "font/ttf",
-    ".eot": "application/vnd.ms-fontobject",
-    ".txt": "text/plain; charset=utf-8",
-    ".map": "application/json; charset=utf-8",
-}
-
-
-class RunRecord(dict):
-    """One recorded run result (a plain dict; the alias documents intent)."""
-
-
-class ServerSettings:
-    """Mutable runtime settings shared between the HTTP layer and a factory.
-
-    The ``kinetic serve`` CLI keeps its LLM config here (model / base_url /
-    api_key): the UI edits it over ``GET``/``POST /settings`` and the
-    ``agent_factory`` reads :meth:`snapshot` when it builds an agent.
-
-    * ``secret_keys`` are NEVER returned by :meth:`public` — only whether each
-      is set (``secrets_set``), so an API key never travels back to the browser.
-    * :meth:`update` ignores ``None`` values, letting a client submit a blank
-      secret field without wiping an already-configured one.
-    """
-
-    def __init__(
-        self,
-        initial: dict[str, Any] | None = None,
-        *,
-        secret_keys: Iterable[str] = (),
-    ) -> None:
-        self._data: dict[str, Any] = dict(initial or {})
-        self._secret_keys = set(secret_keys)
-        self._lock = threading.RLock()
-
-    def snapshot(self) -> dict[str, Any]:
-        """Plain copy of ALL settings, including secrets (server-side use only)."""
-        with self._lock:
-            return dict(self._data)
-
-    def get(self, key: str, default: Any = None) -> Any:
-        with self._lock:
-            return self._data.get(key, default)
-
-    def public(self) -> dict[str, Any]:
-        """Client-safe view: secrets replaced by ``secrets_set`` booleans."""
-        with self._lock:
-            return self._public_from(self._data)
-
-    def update(self, changes: dict[str, Any]) -> dict[str, Any]:
-        with self._lock:
-            for key, value in changes.items():
-                if value is None:
-                    continue
-                self._data[str(key)] = value
-            return self._public_from(self._data)
-
-    def _public_from(self, data: dict[str, Any]) -> dict[str, Any]:
-        out = {k: v for k, v in data.items() if k not in self._secret_keys}
-        out["secrets_set"] = {k: bool(data.get(k)) for k in self._secret_keys}
-        return out
-
 
 class AgentServer:
     """HTTP front-end for one-shot agent runs.
@@ -639,16 +564,7 @@ class AgentServer:
         """Resolve *relative* inside ``static_dir``; ``None`` if off/traversal/absent."""
         if self._static_dir is None:
             return None
-        root = self._static_dir.resolve()
-        try:
-            candidate = (root / relative).resolve()
-        except (OSError, ValueError):
-            return None
-        if candidate != root and root not in candidate.parents:
-            return None  # ../ escapes or absolute paths outside root
-        if not candidate.is_file():
-            return None
-        return candidate
+        return resolve_static_path(self._static_dir, relative)
 
     # --- HTTP plumbing --------------------------------------------------
 
@@ -689,7 +605,7 @@ class AgentServer:
                 self.send_response(200)
                 self.send_header(
                     "Content-Type",
-                    _MIME_TYPES.get(path.suffix.lower(), "application/octet-stream"),
+                    content_type(path),
                 )
                 self.send_header("Content-Length", str(len(body)))
                 self.send_header("Cache-Control", "no-cache")
