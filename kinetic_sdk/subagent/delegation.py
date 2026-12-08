@@ -58,7 +58,9 @@ from kinetic_sdk.subagent.exceptions import (
     RepetitionLimitError,
     SubagentError,
 )
-from kinetic_sdk.subagent.guard import (
+from kinetic_sdk.subagent.guard import (  # noqa: F401 - re-exports for backward compat
+    BACK_PRESSURE_AT_REMAINING,
+    BACK_PRESSURE_INSTRUCTION,
     _GuardedLLMClient,
     unwrap_guarded_client,
 )
