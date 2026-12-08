@@ -101,6 +101,26 @@ class RustTokenCounter:
             return estimate_tokens(text)
 
 
+def _conservative_heuristic_fallback(text: str) -> int:
+    """Conservative character fallback: over-estimates (len//3) so a broken
+    token counter never UNDER-accounts history (which would let compaction
+    run too late). Intended as a safety net, not a primary estimator."""
+    return max(1, len(text) // 3)
+
+
+def default_token_counter() -> Callable[[str], int]:
+    """A real tokenizer out of the box: the bundled Rust BPE when available,
+    else a conservative character heuristic.
+
+    This is the recommended ``token_counter`` for a context manager — it
+    avoids the bare ``len//4`` heuristic (which underestimates Vietnamese and
+    code) without requiring the optional ``tiktoken`` package.
+    """
+    if _kinetic_rs is not None:
+        return RustTokenCounter()
+    return _conservative_heuristic_fallback
+
+
 class TiktokenCounter:
     """Token counter backed by a ``tiktoken`` encoding.
 

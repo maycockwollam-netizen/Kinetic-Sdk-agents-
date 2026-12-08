@@ -14,7 +14,13 @@ from kinetic_sdk.context.manager import (
     ToolOutputCompressor,
     estimate_tokens,
 )
-from kinetic_sdk.context.tokens import ProviderTokenCounter, TiktokenCounter
+from kinetic_sdk.context.tokens import (
+    ProviderTokenCounter,
+    RustTokenCounter,
+    TiktokenCounter,
+    default_token_counter,
+)
+from kinetic_sdk.context.validation import validate_messages, validate_state
 
 __all__ = [
     "ContextManager",
@@ -27,8 +33,12 @@ __all__ = [
     "SimpleTruncateContextManager",
     "SummarizingContextManager",
     "ProviderTokenCounter",
+    "RustTokenCounter",
     "TiktokenCounter",
+    "default_token_counter",
     "ToolOutputCompressor",
     "InjectionGuard",
     "estimate_tokens",
+    "validate_messages",
+    "validate_state",
 ]
