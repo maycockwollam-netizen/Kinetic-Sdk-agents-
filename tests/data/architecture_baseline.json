@@ -282,7 +282,8 @@
       "validate_state",
       "assemble_request",
       "build_system_prompt",
-      "classify_message"
+      "classify_message",
+      "content_kind"
     ],
     "conversation": [
       "CheckpointError",

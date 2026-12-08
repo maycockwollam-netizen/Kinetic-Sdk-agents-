@@ -4,6 +4,7 @@ from kinetic_sdk.context.assembly import (
     assemble_request,
     build_system_prompt,
     classify_message,
+    content_kind,
 )
 from kinetic_sdk.context.injection import InjectionGuard
 from kinetic_sdk.context.manager import (
@@ -49,4 +50,5 @@ __all__ = [
     "assemble_request",
     "build_system_prompt",
     "classify_message",
+    "content_kind",
 ]

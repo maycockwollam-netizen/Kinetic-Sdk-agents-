@@ -29,33 +29,95 @@ _RecalledPrefix = "[Recalled memories]"
 _SUMMARY_MARKERS = ("đã được rút gọn", "đã được tóm tắt")
 
 MessageKind = Literal["original", "summary", "memory", "other"]
+ContentKind = Literal[
+    "text", "tool_use", "tool_result", "image", "multimodal", "mixed", "empty", "unknown"
+]
 
 
-def classify_message(msg: dict[str, Any]) -> MessageKind:
-    """Classify a message as original / summary / memory / other.
+def _is_compaction_metadata(msg: dict[str, Any]) -> bool:
+    """Structural compaction marker (preferred over text sniffing).
 
-    * ``memory`` — the ``[Recalled memories]`` retrieval-injection turn.
-    * ``summary`` — a compaction placeholder/summary (not verbatim history).
-    * ``original`` — a normal user/assistant/tool message.
-    * ``other`` — a message that is neither (e.g. an empty stub).
+    Honoured when present (e.g. a message a host tagged with ``_compaction``);
+    the built-in managers tag elided spans textually as a fallback.
+    """
+    direct = msg.get("_compaction")
+    if isinstance(direct, bool) and direct:
+        return True
+    meta = msg.get("metadata")
+    if isinstance(meta, dict) and meta.get("_compaction") is True:
+        return True
+    return False
+
+
+def content_kind(msg: dict[str, Any]) -> ContentKind:
+    """Classify a message's *content shape* structurally (not by text).
+
+    * ``text`` — plain string (or text-only blocks).
+    * ``tool_use`` / ``tool_result`` — an assistant/result turn carrying tool blocks.
+    * ``image`` / ``multimodal`` — image-only (or image+text/tool) blocks.
+    * ``empty`` — no content / blank string.
+    * ``unknown`` — unparseable content.
     """
     content = msg.get("content")
     if isinstance(content, str):
-        text = content
-    elif isinstance(content, list):
-        text = " ".join(
-            str(b.get("text", "")) if isinstance(b, dict) else str(b)
-            for b in content
-        )
-    else:
-        return "other"
+        return "text" if content.strip() else "empty"
+    if isinstance(content, list) and content:
+        types = {b.get("type", "") for b in content if isinstance(b, dict)} - {""}
+        if not types:
+            return "unknown"
+        if "tool_use" in types and "tool_result" in types:
+            return "mixed"
+        if "image" in types:
+            return "multimodal" if len(types) > 1 else "image"
+        if "tool_use" in types:
+            return "tool_use"
+        if "tool_result" in types:
+            return "tool_result"
+        return "mixed" if len(types) > 1 else "text"
+    return "empty"
+
+
+def _content_text(msg: dict[str, Any]) -> str:
+    """Flatten content to text for the memory/summary marker checks."""
+    content = msg.get("content")
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for b in content:
+            if isinstance(b, dict):
+                kind = b.get("type")
+                if kind in ("text", None):
+                    parts.append(str(b.get("text", "")))
+                elif kind == "tool_result" and isinstance(b.get("content"), str):
+                    parts.append(b["content"])
+            else:
+                parts.append(str(b))
+        return " ".join(parts)
+    return ""
+
+
+def classify_message(msg: dict[str, Any]) -> MessageKind:
+    """Classify a message's *origin*: original / summary / memory / other.
+
+    Decision order (structural before textual):
+    1. structured ``_compaction`` metadata -> summary;
+    2. ``[Recalled memories]`` retrieval prefix -> memory;
+    3. compaction placeholder/summary markers in text -> summary;
+    4. any content (text or structured tool/image/multimodal blocks) -> original;
+    5. empty/unparseable -> other.
+    """
+    if _is_compaction_metadata(msg):
+        return "summary"
+    text = _content_text(msg)
     if text.startswith(_RecalledPrefix):
         return "memory"
     if any(marker in text for marker in _SUMMARY_MARKERS):
         return "summary"
-    if not text.strip():
-        return "other"
-    return "original"
+    kind = content_kind(msg)
+    if kind in ("text", "tool_use", "tool_result", "image", "multimodal", "mixed"):
+        return "original"
+    return "other"
 
 
 def build_system_prompt(system_prompt: str | None, task_append: str | None) -> str | None:

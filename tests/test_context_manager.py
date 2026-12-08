@@ -104,7 +104,9 @@ def test_should_compact_false_for_short_conversation():
 
 
 def test_should_compact_true_past_threshold():
-    manager = SimpleTruncateContextManager(safety_threshold=0.8)
+    # Deterministic: pin the legacy character heuristic so the test is
+    # independent of the default tokenizer (Rust BPE) used by a bare manager.
+    manager = SimpleTruncateContextManager(safety_threshold=0.8, token_counter=estimate_tokens)
     state = ConversationState()
     state.messages.append(_user("x" * 400))  # ~100 tokens
     # 0.8 * 100 = 80 < 100 -> over budget.
