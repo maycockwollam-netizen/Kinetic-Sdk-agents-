@@ -307,6 +307,7 @@ class AsyncAgent:
             model_context_limit if model_context_limit is not None else self.DEFAULT_MODEL_CONTEXT_LIMIT
         )
         self.validate_context = validate_context
+        self._context_integrity_failures = 0
         self.permission_policy: PermissionPolicy = (
             permission_policy if permission_policy is not None else AllowListPolicy()
         )
@@ -1044,6 +1045,7 @@ class AsyncAgent:
                     manager.estimate_state_tokens, self.state
                 ),
                 "duration_ms": duration_ms,
+                "tool_results_truncated": getattr(manager, "_last_truncated_count", 0),
             },
         )
 
@@ -1100,10 +1102,15 @@ class AsyncAgent:
         """
         problems = validate_state(self.state)
         if problems:
+            self._context_integrity_failures += 1
             redacted = [redact_secrets(problem) for problem in problems]
             await self._emit(
                 "context.integrity_failed",
-                {"problems": redacted, "count": len(redacted)},
+                {
+                    "problems": redacted,
+                    "count": len(redacted),
+                    "total_failures": self._context_integrity_failures,
+                },
             )
             logger.warning("Context integrity check failed: %s", "; ".join(redacted))
         return problems
