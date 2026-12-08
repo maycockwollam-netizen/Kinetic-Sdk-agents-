@@ -15,6 +15,12 @@ from kinetic_sdk.agent.classifier import (
     TaskClassifier,
     TaskComplexity,
 )
+from kinetic_sdk.agent.identity import (
+    agent_id_for,
+    async_agent_id_for,
+    set_agent_id,
+    set_async_agent_id,
+)
 from kinetic_sdk.agent.modes import AgentMode
 from kinetic_sdk.agent.planning import (
     AnswerVerifier,
@@ -52,4 +58,8 @@ __all__ = [
     "TaskComplexity",
     "VerificationResult",
     "StuckDetector",
+    "agent_id_for",
+    "async_agent_id_for",
+    "set_agent_id",
+    "set_async_agent_id",
 ]

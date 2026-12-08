@@ -71,7 +71,7 @@ class FileHistoryTool(Tool):
         :meth:`FileTool.bind` so sub-agents share the cross-tree lock registry.
         """
         if owner_id is None:
-            from kinetic_sdk.subagent.delegation import agent_id_for
+            from kinetic_sdk.agent import agent_id_for
 
             owner_id = agent_id_for(agent)
         self._owner_id = owner_id

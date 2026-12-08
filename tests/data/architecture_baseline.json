@@ -77,13 +77,11 @@
     "eval.runner -> kinetic_sdk.observability.logger",
     "eval.runner -> kinetic_sdk.observability.trace",
     "files.history -> kinetic_sdk.agent.agent",
-    "files.history -> kinetic_sdk.subagent.delegation",
     "files.history -> kinetic_sdk.workspace.base",
     "files.patch -> kinetic_sdk.workspace.base",
     "files.search -> kinetic_sdk.workspace.base",
     "files.snapshots -> kinetic_sdk.workspace.base",
     "files.tool -> kinetic_sdk.agent.agent",
-    "files.tool -> kinetic_sdk.subagent.delegation",
     "files.tool -> kinetic_sdk.workspace.base",
     "git.tool -> kinetic_sdk.security.redact",
     "hooks.base -> kinetic_sdk.llm.client",
@@ -236,7 +234,11 @@
       "TaskClassifier",
       "TaskComplexity",
       "VerificationResult",
-      "StuckDetector"
+      "StuckDetector",
+      "agent_id_for",
+      "async_agent_id_for",
+      "set_agent_id",
+      "set_async_agent_id"
     ],
     "ask_user": [
       "AskUserTool"

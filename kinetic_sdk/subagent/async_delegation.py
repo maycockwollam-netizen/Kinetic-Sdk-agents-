@@ -18,12 +18,11 @@ from __future__ import annotations
 
 import logging
 import math
-import threading
 import uuid
-import weakref
 from datetime import datetime, timezone
 from typing import Any, AsyncIterator, Callable
 
+from kinetic_sdk.agent import async_agent_id_for, set_async_agent_id
 from kinetic_sdk.agent.async_agent import AsyncAgent
 from kinetic_sdk.conversation.state import ConversationState
 from kinetic_sdk.event.bus import Event
@@ -59,20 +58,6 @@ logger = logging.getLogger(__name__)
 #: from the parent's. The result may be either client flavour — AsyncAgent
 #: wraps sync clients automatically.
 AsyncLLMFactory = Callable[[str], AsyncLLMClient | LLMClient]
-
-_AGENT_IDS: "weakref.WeakKeyDictionary[AsyncAgent, str]" = weakref.WeakKeyDictionary()
-_AGENT_IDS_LOCK = threading.Lock()
-
-
-def async_agent_id_for(agent: AsyncAgent) -> str:
-    """Stable delegation id for an :class:`AsyncAgent` (audit tree building)."""
-    with _AGENT_IDS_LOCK:
-        known = _AGENT_IDS.get(agent)
-        if known is None:
-            known = uuid.uuid4().hex
-            _AGENT_IDS[agent] = known
-        return known
-
 
 class _GuardedAsyncLLMClient(AsyncLLMClient):
     """Async LLM client wrapper charging tool calls to budget + breaker.
@@ -286,8 +271,7 @@ def spawn_async_subagent(
     for clone in file_tool_clones:
         clone.bind(sub_agent, owner_id=agent_id)
 
-    with _AGENT_IDS_LOCK:
-        _AGENT_IDS[sub_agent] = agent_id
+    set_async_agent_id(sub_agent, agent_id)
     _audit_spawn_async(
         parent_agent,
         spec,
