@@ -37,8 +37,6 @@ concurrent task; independent agents run concurrently just fine.
 from __future__ import annotations
 
 import asyncio
-import hashlib
-import inspect
 import json
 import logging
 import os
@@ -55,10 +53,24 @@ from kinetic_sdk.agent.async_classifier import (
     AsyncDefaultClassifier,
     AsyncTaskClassifier,
 )
-from kinetic_sdk.agent.budget import RunBudget, RunBudgetExceeded
+from kinetic_sdk.agent.budget import RunBudget
 from kinetic_sdk.agent.classifier import TaskClassifier
 from kinetic_sdk.agent.modes import AgentMode
+from kinetic_sdk.agent.orchestrator import (
+    accepts_idempotency_key,
+    assistant_content,
+    budget_check,
+    first_user_message,
+    format_tool_output,
+    idempotency_key,
+    needs_idempotency_key,
+    preview,
+    system_prompt_append,
+    tool_output_for_state,
+    verification_problems,
+)
 from kinetic_sdk.agent.planning import AnswerVerifier, Plan, PlanStrategy
+from kinetic_sdk.agent.result import AgentResult
 from kinetic_sdk.agent.structured import (
     CORRECTION_TEMPLATE,
     DEFAULT_STRUCTURED_RETRIES,
@@ -101,8 +113,9 @@ from kinetic_sdk.security.policy import (
     PermissionPolicy,
 )
 from kinetic_sdk.security.redact import redact_secrets
-from kinetic_sdk.tool.base import Tool, ToolFailureCategory, ToolResult, ToolRiskLevel
+from kinetic_sdk.tool.base import Tool, ToolFailureCategory, ToolResult
 from kinetic_sdk.tool.validation import validate_tool_input
+from kinetic_sdk.verify import VerificationEvidence, verification_schema
 
 logger = logging.getLogger(__name__)
 
@@ -206,6 +219,8 @@ class AsyncAgent:
         answer_verifier: AnswerVerifier | None = None,
         max_verification_retries: int = 1,
         verifier_fail_closed: bool = True,
+        verification_required: bool = False,
+        consecutive_tool_error_guidance: int = 3,
         max_transient_retries: int = 2,
         transient_retry_backoff_seconds: float = 0.25,
         injection_guard: InjectionGuard | bool | None = None,
@@ -329,6 +344,17 @@ class AsyncAgent:
         #: Parsed final answer of the last ``run(output_schema=...)`` (None
         #: when no schema was requested or validation ultimately failed).
         self.structured_output: Any = None
+        #: Parsed verification evidence from the last run when the agent
+        #: was required to prove it completed its work (same contract as the
+        #: sync agent).
+        self.verification_evidence: VerificationEvidence | None = None
+        #: Request-local flag: verification was enforced for THIS run.
+        self._effective_verify: bool = False
+        #: Rich outcome of the most recent run (see
+        #: :class:`~kinetic_sdk.agent.result.AgentResult`); ``None`` before
+        #: the first run finishes — mirrors the sync Agent.
+        self.last_result: AgentResult | None = None
+        self._run_started: float | None = None
         #: Optional long-term memory (recall before runs, store after).
         self.memory = memory
         self.memory_recall_limit = memory_recall_limit
@@ -368,6 +394,15 @@ class AsyncAgent:
         #: rejection so it cannot silently approve unverified answers. Set to
         #: False to fail open (accept on verifier error).
         self.verifier_fail_closed = verifier_fail_closed
+        #: Verifying a run requires proof (changed files, commands, a passing
+        #: test result) in the final answer — mirrors the sync Agent.
+        self.verification_required: bool = verification_required
+        if consecutive_tool_error_guidance < 0:
+            raise ValueError("consecutive_tool_error_guidance must be non-negative")
+        #: Inject a strategy-change message after this many consecutive tool
+        #: errors (0 disables the guidance) — mirrors the sync Agent.
+        self.consecutive_tool_error_guidance = consecutive_tool_error_guidance
+        self._consecutive_tool_errors = 0
         self.plan: Plan | None = None
         self.injection_guard: InjectionGuard | None = (
             None if injection_guard is False else injection_guard if isinstance(injection_guard, InjectionGuard) else InjectionGuard()
@@ -439,6 +474,7 @@ class AsyncAgent:
         stream: bool = False,
         output_schema: dict[str, Any] | None = None,
         structured_retries: int | None = None,
+        verify: bool | None = None,
     ) -> str:
         """Run the async agent loop (see :meth:`_run_with_guard`).
 
@@ -457,6 +493,7 @@ class AsyncAgent:
                     stream=stream,
                     output_schema=output_schema,
                     structured_retries=structured_retries,
+                    verify=verify,
                 )
         finally:
             self._active_output_schema = None
@@ -468,6 +505,7 @@ class AsyncAgent:
         stream: bool = False,
         output_schema: dict[str, Any] | None = None,
         structured_retries: int | None = None,
+        verify: bool | None = None,
     ) -> str:
         """Run the agent loop until the model stops calling tools.
 
@@ -485,6 +523,9 @@ class AsyncAgent:
                 ``agent.text_delta`` event (payload: ``{"delta": str}``).
                 Clients without streaming support fall back to a plain
                 ``chat()`` call (logged, no deltas emitted).
+            verify: When ``True`` the final structured answer must carry proof
+                of completion (see :attr:`verification_required`); ``None``
+                defers to the constructor flag, overriding it per-run.
 
         Returns:
             The final assistant text. On ``max_iterations`` the last text
@@ -494,6 +535,11 @@ class AsyncAgent:
         """
         resuming = self._resuming_checkpoint and user_message is None
         self.structured_output = None
+        self.verification_evidence = None
+        _effective_verify = self.verification_required if verify is None else verify
+        self._effective_verify = _effective_verify
+        if _effective_verify and output_schema is None:
+            output_schema = verification_schema()
         if resuming and self._pending_confirmation is not None:
             raise RuntimeError("Resolve the pending confirmation before continuing this checkpoint")
         if user_message is not None and self.memory is not None:
@@ -514,6 +560,7 @@ class AsyncAgent:
             self._cancel_event.clear()
             self._stop_reason = None
             self._run_id = str(uuid.uuid4())
+            self._run_started = time.perf_counter()
             await self._trigger_hooks(
                 HookPoint.BEFORE_RUN,
                 HookContext(
@@ -553,6 +600,9 @@ class AsyncAgent:
             await self._emit("agent.error", {"reason": "exception", "error": str(exc)})
             if self.memory is not None:
                 await self._clear_working_memory()
+            self.last_result = self._build_result(
+                final_text="", error=f"{type(exc).__name__}: {exc}"
+            )
             raise
 
         self._resuming_checkpoint = False
@@ -569,7 +619,29 @@ class AsyncAgent:
         if self.memory is not None:
             await self._clear_working_memory()
         self._active_output_schema = None
+        self.last_result = self._build_result(final_text=final_text)
         return final_text
+
+    def _build_result(self, final_text: str, error: str | None = None) -> AgentResult:
+        """Assemble the rich per-run :class:`AgentResult` from live state.
+
+        Mirrors the sync agent's builder so ``last_result`` is available on
+        both runtimes.
+        """
+        return AgentResult(
+            final_text=final_text,
+            structured_output=self.structured_output,
+            run_id=self._run_id,
+            mode=self.mode,
+            usage=self.usage.snapshot().to_dict(),
+            duration_seconds=(
+                None
+                if self._run_started is None
+                else time.perf_counter() - self._run_started
+            ),
+            cancelled=self._cancel_event.is_set(),
+            error=error,
+        )
 
     def escalate(self) -> bool:
         """Escalate from FLASH to MAX mid-task. Returns True if it escalated.
@@ -716,15 +788,11 @@ class AsyncAgent:
                 logger.info("Agent run cancelled at iteration %d", iteration)
                 await self._emit("agent.cancelled", {"iteration": iteration})
                 return final_text
-            if self.run_budget is not None:
-                try:
-                    self.run_budget.check()
-                except RunBudgetExceeded as exc:
-                    logger.warning("Run budget exceeded: %s", exc)
-                    await self._emit(
-                        "agent.budget_exceeded", self.run_budget.details()
-                    )
-                    return f"Run stopped: budget exceeded ({exc})."
+            details, budget_stop = budget_check(self.run_budget)
+            if budget_stop is not None:
+                logger.warning("Run budget exceeded")
+                await self._emit("agent.budget_exceeded", details or {})
+                return budget_stop
             reflect_this_turn = self.reflection_on_error and self._pending_reflection
             self._pending_reflection = False
             system_append = self._system_prompt_append(hook_results)
@@ -825,6 +893,7 @@ class AsyncAgent:
 
             any_error = await self._execute_tool_calls(response.tool_calls)
             self._pending_reflection = any_error
+            await self._maybe_inject_tool_error_guidance(any_error)
             await self._persist_state()
 
             if self._stop_reason is not None:
@@ -849,6 +918,34 @@ class AsyncAgent:
                 {"reason": "max_iterations", "iterations": self.max_iterations},
             )
         return final_text
+
+    async def _maybe_inject_tool_error_guidance(self, any_error: bool) -> None:
+        """Nudge the model to change strategy after repeated tool failures.
+
+        Mirrors the sync agent: after ``consecutive_tool_error_guidance``
+        errors in a row a short user message is injected and the counter
+        resets, so guidance is re-emitted only if failures keep happening.
+        """
+        if self.consecutive_tool_error_guidance <= 0:
+            self._consecutive_tool_errors = 0
+            return
+        if not any_error:
+            self._consecutive_tool_errors = 0
+            return
+        self._consecutive_tool_errors += 1
+        if self._consecutive_tool_errors < self.consecutive_tool_error_guidance:
+            return
+        self.state.add_user_message(
+            f"You have encountered {self._consecutive_tool_errors} consecutive tool errors. "
+            "Stop repeating the same failing approach. Inspect the latest tool error and "
+            "check preconditions (file contents, paths, permissions, availability), then "
+            "change strategy: try a different tool, different arguments, or a smaller step."
+        )
+        await self._emit(
+            "agent.tool_error_guidance",
+            {"consecutive_errors": self._consecutive_tool_errors},
+        )
+        self._consecutive_tool_errors = 0
 
     async def _maybe_escalate(
         self, iteration: int, *, triggered_by_error: bool, already_escalated: bool
@@ -879,10 +976,7 @@ class AsyncAgent:
 
     def _first_user_message(self) -> str | None:
         """Return the most recent user text message, if any (for re-runs)."""
-        for msg in reversed(self.state.messages):
-            if msg.get("role") == "user" and isinstance(msg.get("content"), str):
-                return msg["content"]
-        return None
+        return first_user_message(self.state)
 
     async def _maybe_compact_context(self) -> None:
         """Compact the history before an LLM call when over the threshold.
@@ -971,7 +1065,27 @@ class AsyncAgent:
         ok, value, problems = check_final_answer(schema, text)
         if ok:
             self.structured_output = value
+            # build verification evidence when this final answer was required
+            # to match the verification schema (mirrors the sync agent).
+            if getattr(self, "_effective_verify", False) and isinstance(value, dict):
+                try:
+                    self.verification_evidence = VerificationEvidence.from_dict(value)
+                except Exception:
+                    self.verification_evidence = None
             await self._emit("agent.structured_output_parsed", {"schema": schema})
+            if getattr(self, "_effective_verify", False):
+                problems = self._verification_problems()
+                if problems:
+                    await self._emit("agent.verification_unverified", {"problems": problems})
+                    if retries_left > 0:
+                        self.state.add_user_message(
+                            "Your final answer does not prove the task is complete. "
+                            f"Problems: {'; '.join(problems)}. "
+                            "Reply with ONLY a corrected JSON object."
+                        )
+                        await self._emit("agent.verification_retry", {"problems": problems})
+                        return "retry"
+                    return "break"
             return "break"
         if retries_left > 0:
             self.state.add_user_message(
@@ -981,6 +1095,9 @@ class AsyncAgent:
             return "retry"
         await self._emit("agent.structured_output_invalid", {"problems": problems})
         return "break"
+
+    def _verification_problems(self) -> list[str]:
+        return verification_problems(self.verification_evidence)
 
     async def _create_plan(self, user_message: str | None) -> Plan | None:
         """Create an opt-in synchronous plan without blocking the event loop."""
@@ -1026,16 +1143,7 @@ class AsyncAgent:
 
     def _system_prompt_append(self, results: list[HookResult]) -> str | None:
         """Collect hook and plan additions for this LLM request."""
-        additions = [
-            result.modified_context["system_prompt"]
-            for result in results
-            if result.modified_context
-            and isinstance(result.modified_context.get("system_prompt"), str)
-            and result.modified_context["system_prompt"].strip()
-        ]
-        if self.plan is not None:
-            additions.insert(0, self.plan.to_prompt())
-        return "\n\n".join(additions) or None
+        return system_prompt_append(results, self.plan)
 
     async def _recall_memory(self, query: str) -> None:
         """Inject relevant memories before the task (fail-soft, like sync)."""
@@ -1159,22 +1267,9 @@ class AsyncAgent:
     def _assistant_content(self, response: LLMResponse) -> Any:
         """Build the assistant message ``content`` to store in history.
 
-        Reproduces Anthropic's content-block shape so the history can be
-        replayed to the model verbatim: text blocks + tool_use blocks.
+        Delegates to the shared :func:`kinetic_sdk.agent.orchestrator`.
         """
-        blocks: list[dict[str, Any]] = []
-        if response.content:
-            blocks.append({"type": "text", "text": response.content})
-        for call in response.tool_calls:
-            blocks.append(
-                {
-                    "type": "tool_use",
-                    "id": call.id,
-                    "name": call.name,
-                    "input": call.arguments,
-                }
-            )
-        return blocks if blocks else response.content
+        return assistant_content(response)
 
     async def _execute_tool_calls(self, calls: list[ToolCall]) -> bool:
         """Execute each tool call in order and append results to the state.
@@ -1551,15 +1646,14 @@ class AsyncAgent:
 
     @staticmethod
     def _accepts_idempotency_key(tool: Tool) -> bool:
-        return "idempotency_key" in inspect.signature(tool.execute).parameters
+        return accepts_idempotency_key(tool)
 
     @staticmethod
     def _needs_idempotency_key(tool: Tool) -> bool:
-        return tool.risk_level in {ToolRiskLevel.WRITE, ToolRiskLevel.DESTRUCTIVE}
+        return needs_idempotency_key(tool)
 
     def _idempotency_key(self, tool: Tool, arguments: dict[str, Any]) -> str:
-        payload = json.dumps({"tool": tool.name, "arguments": arguments, "run_id": self._run_id}, sort_keys=True, default=str, separators=(",", ":"))
-        return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+        return idempotency_key(tool, arguments, self._run_id)
 
     async def _trigger_hooks(
         self, point: HookPoint, context: HookContext
@@ -1714,23 +1808,15 @@ class AsyncAgent:
     @staticmethod
     def _format_tool_output(result: ToolResult) -> str:
         """Serialise a ToolResult to a string the model can read back."""
-        if result.is_error:
-            return json.dumps({"error": result.error})
-        payload = result.output
-        try:
-            return json.dumps(payload) if not isinstance(payload, str) else payload
-        except (TypeError, ValueError):
-            return str(payload)
+        return format_tool_output(result)
 
     def _tool_output_for_state(self, call: ToolCall, result: ToolResult) -> str:
-        output = self._format_tool_output(result)
-        return self.injection_guard.wrap(output, f"tool:{call.name}") if self.injection_guard else output
+        return tool_output_for_state(call, result, self.injection_guard)
 
     @staticmethod
     def _preview(value: Any, limit: int = 200) -> str:
         """Truncate a value to a short string for event payloads/logs."""
-        s = str(value)
-        return s if len(s) <= limit else s[:limit] + "..."
+        return preview(value, limit)
 
     async def _emit(self, event_type: str, payload: dict[str, Any]) -> None:
         """Publish a lifecycle event if a bus is attached.
