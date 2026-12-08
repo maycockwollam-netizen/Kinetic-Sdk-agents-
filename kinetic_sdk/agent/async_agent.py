@@ -110,13 +110,13 @@ from kinetic_sdk.agent.verification import (
 from kinetic_sdk.agent.verification import (
     interpret_verdict as _interpret_verdict_impl,
 )
+from kinetic_sdk.context import assemble_request, validate_state
 from kinetic_sdk.context.injection import InjectionGuard
 from kinetic_sdk.context.manager import (
     ContextManager,
     SimpleTruncateContextManager,
     SummarizingContextManager,
 )
-from kinetic_sdk.context.validation import validate_state
 from kinetic_sdk.conversation.state import ConversationState
 from kinetic_sdk.conversation.store import ConversationStore
 from kinetic_sdk.event.bus import Event, EventBus
@@ -1063,9 +1063,11 @@ class AsyncAgent:
         """
         if self.validate_context:
             await self._check_context_integrity()
-        system, messages = self.state.for_llm()
-        if system_append:
-            system = f"{system}\n\n{system_append}" if system else system_append
+        system, messages, assembly_stats = assemble_request(
+            self.state, task_append=system_append
+        )
+        if assembly_stats["summary"] or assembly_stats["memory"]:
+            await self._emit("context.assembled", assembly_stats)
         tools = self.tool_schemas() or None
         if not stream:
             response = await self.llm.chat(messages=messages, tools=tools, system=system)

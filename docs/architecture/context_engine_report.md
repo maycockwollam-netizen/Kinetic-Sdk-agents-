@@ -50,18 +50,16 @@
 → **Không tối ưu hóa** (không đổi chính xác lấy hiệu năng).
 
 ## 10. Giới hạn chưa xử lý
-- **P0 Assembly** (deterministic + phân cấp ưu tiên + phân biệt gốc/summary) — **chưa triển khai** (chỉ giữ hiện trạng: `for_llm` + `system_append` + memory-recall; ghi trong architecture doc là "prio hệ thống": system→memory→history).
-- **P0 Compaction bảo toàn thông tin sâu** (mục tiêu task, quyết định, work-done/remaining trong summary) — **chưa**; hiện ProgressiveSummarizer có `StructuredSummary` (goal/decisions/files/errors/open_questions) nhưng chưa bổ sung done/remaining.
-- **P1 Tool Result external store** — **ngoài phạm vi** (kiến trúc chưa có storage; task nói không tự dựng nếu chưa cần).
+- **Tool Result external store** — **ngoài phạm vi** (kiến trúc chưa có storage; task nói không tự dựng nếu chưa cần; user xác nhận).
 - **P2 Retrieval** — **không nâng cấp** (đã fail-soft + limit + tier; tránh thành Memory DB thứ hai).
 - Validation hiện **chỉ cảnh báo (emit event)**, không tự repair history (task: "không âm thầm xóa tool result bắt buộc" — đúng hướng).
+- P0 Assembly/Compaction nâng cao **đã triển khai** trong PR #179 (xem thay đổi §4).
 
 ## 11. Đề xuất task tiếp theo
-1. **Assembly layer**: `context/assembly.py` — build system prompt (system/system_append/memory-retrieval) + đánh dấu summary-vs-original + published prio; wire vào `_call_llm` (giữ `for_llm` compat).
-2. **Compaction information-preserving**: mở rộng `StructuredSummary` (done/failed/verifying) + pre-check hết thông tin thiết yếu trước khi elide.
-3. Wire `default_token_counter()` làm default mới cho `ContextManager._count_tokens` (có chừa `estimate_tokens` cho backward-compat) sau khi thống nhất với test cũ.
-4. Metrics tập trung: `ContextMetrics` recorder nếu users cần dashboards.
+1. Wire `default_token_counter()` làm default mới cho `ContextManager._count_tokens` (chừa `estimate_tokens` backward-compat) sau khi rà soát test cũ.
+2. Validation nâng thành "repair-guided": khi phát hiện integrity lỗi, đề xuất fallback compaction thay vì chỉ emit (giữ nguyên tắc không xóa bắt buộc).
+3. Metrics tập trung thành `ContextMetrics` recorder nếu users cần dashboards.
 
 ---
 
-**Chốt trung thực:** Đã hoàn thành **GĐ1 (audit) + lõi P0 Integrity/Token-Budget + P1 Observability + GĐ4/GĐ5/GĐ6** — đầy đủ bằng chứng (15 test mới, full suite 1862, benchmark). **P0 Assembly nâng cao + P0 Compaction information-preserving vẫn CHƯA triển khai** (liệt kê ở §11). Không tuyên bố "hoàn toàn xong".
+**Chốt trung thực:** Đã hoàn thành **GĐ1–GĐ6** trong Context Engine upgrade: audit, lõi P0 (Integrity / Token Budget / Assembly / Compaction info-preserving), P1 Observability, GĐ4 doc, GĐ5 test (19 test mới, full suite 1866), GĐ6 benchmark. P0 Assembly + Compaction bổ sung ở PR #179 (#177/#178 merged). Các mục còn ngoài phạm vi / tùy chọn nêu rõ ở §10–11.
