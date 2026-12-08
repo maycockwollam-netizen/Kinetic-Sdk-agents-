@@ -2,7 +2,7 @@
 
 import pytest
 
-from kinetic_sdk.terminal.docker import SandboxWrapperError, docker_run_wrapper
+from kinetic_sdk.docker import SandboxWrapperError, docker_run_wrapper
 
 
 def test_docker_run_wrapper_builds_all_hardening_options_in_order() -> None:

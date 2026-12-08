@@ -39,11 +39,9 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import os
 import threading
 import time
 import uuid
-import warnings
 from dataclasses import replace
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, Iterable, Literal
@@ -55,6 +53,13 @@ from kinetic_sdk.agent.async_classifier import (
 )
 from kinetic_sdk.agent.budget import RunBudget
 from kinetic_sdk.agent.classifier import TaskClassifier
+from kinetic_sdk.agent.execution import (
+    circuit_is_open,
+    enforce_parallel_thread_safety,
+    record_circuit_result,
+    resolve_max_transient_retries,
+    resolve_tool_timeout,
+)
 from kinetic_sdk.agent.modes import AgentMode
 from kinetic_sdk.agent.orchestrator import (
     accepts_idempotency_key,
@@ -1356,24 +1361,8 @@ class AsyncAgent:
         # - implement clone_for_subagent() so each sub-agent gets its own instance
         # - or be declared thread_safe=True after careful review
         if self.parallel_tool_execution:
-            for i, call, tool, arguments in pending:
-                if not getattr(tool, "thread_safe", False):
-                    if os.environ.get("KINETIC_ENFORCE_THREAD_SAFE", "warn") == "error":
-                        raise RuntimeError(
-                            f"Tool {tool.name!r} has thread_safe=False but parallel_tool_execution=True. "
-                            "Either set thread_safe=True (if the tool has no mutable state), "
-                            "implement clone_for_subagent(), or run with parallel_tool_execution=False. "
-                            "Set KINETIC_ENFORCE_THREAD_SAFE=error to make this a hard error."
-                        )
-                    else:
-                        warnings.warn(
-                            f"Tool {tool.name!r} has thread_safe=False but parallel_tool_execution=True. "
-                            "This may cause race conditions if the tool has mutable state. "
-                            "Set thread_safe=True, implement clone_for_subagent(), or use parallel_tool_execution=False. "
-                            "Set KINETIC_ENFORCE_THREAD_SAFE=error to make this a hard error.",
-                            RuntimeWarning,
-                            stacklevel=2,
-                        )
+            enforce_parallel_thread_safety(tool for _, _, tool, _ in pending)
+
         return await self._dispatch_and_record(calls, pending, early_or_skip, skipped)
 
     async def _dispatch_and_record(
@@ -1610,38 +1599,19 @@ class AsyncAgent:
         return result
 
     def _tool_timeout(self, tool: Tool) -> float | None:
-        policy = tool.execution_policy
-        return policy.timeout_seconds if policy and policy.timeout_seconds is not None else self.tool_timeout
+        return resolve_tool_timeout(tool.execution_policy, self.tool_timeout)
 
     def _max_transient_retries(self, tool: Tool) -> int:
-        policy = tool.execution_policy
-        return policy.max_transient_retries if policy and policy.max_transient_retries is not None else self.max_transient_retries
+        return resolve_max_transient_retries(tool.execution_policy, self.max_transient_retries)
 
     def _circuit_is_open(self, tool: Tool) -> bool:
-        policy = tool.execution_policy
-        if policy is None or policy.circuit_breaker_threshold is None:
-            return False
-        failures, open_until = self._circuit_breakers.get(tool.name, (0, None))
-        if open_until is None:
-            return False
-        if time.monotonic() < open_until:
-            return True
-        self._circuit_breakers[tool.name] = (0, None)
-        return False
+        return circuit_is_open(
+            tool.execution_policy, self._circuit_breakers, tool.name
+        )
 
     def _record_circuit_result(self, name: str, tool: Tool, result: ToolResult) -> None:
-        policy = tool.execution_policy
-        threshold = policy.circuit_breaker_threshold if policy else None
-        if policy is None or threshold is None:
-            return
-        if not result.is_error:
-            self._circuit_breakers[name] = (0, None)
-            return
-        failures, _ = self._circuit_breakers.get(name, (0, None))
-        failures += 1
-        self._circuit_breakers[name] = (
-            failures,
-            time.monotonic() + policy.circuit_breaker_cooldown_seconds if failures >= threshold else None,
+        record_circuit_result(
+            tool.execution_policy, self._circuit_breakers, name, result
         )
 
     @staticmethod
