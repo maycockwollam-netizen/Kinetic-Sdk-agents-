@@ -116,6 +116,7 @@ from kinetic_sdk.context.manager import (
     SimpleTruncateContextManager,
     SummarizingContextManager,
 )
+from kinetic_sdk.context.validation import validate_state
 from kinetic_sdk.conversation.state import ConversationState
 from kinetic_sdk.conversation.store import ConversationStore
 from kinetic_sdk.event.bus import Event, EventBus
@@ -235,6 +236,7 @@ class AsyncAgent:
         state_store: ConversationStore | None = None,
         replay_recorder: ReplayRecorder | None = None,
         validate_tool_inputs: bool = True,
+        validate_context: bool = True,
         parallel_tool_execution: bool = False,
         memory: MemoryProvider | None = None,
         memory_recall_limit: int = 3,
@@ -304,6 +306,7 @@ class AsyncAgent:
         self.model_context_limit: int = (
             model_context_limit if model_context_limit is not None else self.DEFAULT_MODEL_CONTEXT_LIMIT
         )
+        self.validate_context = validate_context
         self.permission_policy: PermissionPolicy = (
             permission_policy if permission_policy is not None else AllowListPolicy()
         )
@@ -1023,7 +1026,10 @@ class AsyncAgent:
         if not should:
             return
         before = len(self.state.messages)
+        tokens_before = await asyncio.to_thread(manager.estimate_state_tokens, self.state)
+        started = time.perf_counter()
         self.state = await asyncio.to_thread(manager.compact, self.state)
+        duration_ms = (time.perf_counter() - started) * 1000.0
         after = len(self.state.messages)
         logger.info("Context compacted: %d -> %d messages", before, after)
         await self._emit(
@@ -1033,7 +1039,11 @@ class AsyncAgent:
                 "messages_before": before,
                 "messages_after": after,
                 "messages_removed": before - after,
-                "estimated_tokens_after": manager.estimate_state_tokens(self.state),
+                "estimated_tokens_before": tokens_before,
+                "estimated_tokens_after": await asyncio.to_thread(
+                    manager.estimate_state_tokens, self.state
+                ),
+                "duration_ms": duration_ms,
             },
         )
 
@@ -1049,6 +1059,8 @@ class AsyncAgent:
         escalation) works unchanged. A client that does not implement
         streaming falls back to a plain ``chat`` call.
         """
+        if self.validate_context:
+            await self._check_context_integrity()
         system, messages = self.state.for_llm()
         if system_append:
             system = f"{system}\n\n{system_append}" if system else system_append
@@ -1078,6 +1090,23 @@ class AsyncAgent:
             final = LLMResponse(content="", stop_reason="end_turn")
         await self._record_usage(final)
         return final
+
+    async def _check_context_integrity(self) -> list[str]:
+        """Validate conversation-history integrity before an LLM call.
+
+        Mirrors the sync agent's check — emits ``context.integrity_failed``
+        (never mutates the state) when the history violates the tool
+        call/result invariants.
+        """
+        problems = validate_state(self.state)
+        if problems:
+            redacted = [redact_secrets(problem) for problem in problems]
+            await self._emit(
+                "context.integrity_failed",
+                {"problems": redacted, "count": len(redacted)},
+            )
+            logger.warning("Context integrity check failed: %s", "; ".join(redacted))
+        return problems
 
     async def _check_structured(
         self, schema: dict[str, Any], text: str, retries_left: int

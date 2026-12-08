@@ -100,6 +100,7 @@ from kinetic_sdk.context.manager import (
     SummarizingContextManager,
     estimate_tokens,
 )
+from kinetic_sdk.context.validation import validate_state
 from kinetic_sdk.conversation.state import ConversationState
 from kinetic_sdk.conversation.store import ConversationStore
 from kinetic_sdk.event.bus import Event, EventBus
@@ -290,6 +291,7 @@ class Agent:
         replay_recorder: ReplayRecorder | None = None,
         checkpoint_manager: CheckpointManager | None = None,
         validate_tool_inputs: bool = True,
+        validate_context: bool = True,
         parallel_tool_execution: bool = False,
         memory: MemoryProvider | None = None,
         memory_recall_limit: int = 3,
@@ -346,6 +348,10 @@ class Agent:
         self.model_context_limit: int = (
             model_context_limit if model_context_limit is not None else self.DEFAULT_MODEL_CONTEXT_LIMIT
         )
+        #: When True, the agent validates conversation-history integrity just
+        #: before each LLM call and emits ``context.integrity_failed`` (never
+        #: silently mutates) if a corrupted tool call/result pairing is found.
+        self.validate_context = validate_context
         self.permission_policy: PermissionPolicy = (
             permission_policy if permission_policy is not None else AllowListPolicy()
         )
@@ -1116,7 +1122,10 @@ class Agent:
         if manager is None or not manager.should_compact(self.state, self.model_context_limit):
             return
         before = len(self.state.messages)
+        tokens_before = manager.estimate_state_tokens(self.state)
+        started = time.perf_counter()
         self.state = manager.compact(self.state)
+        duration_ms = (time.perf_counter() - started) * 1000.0
         after = len(self.state.messages)
         logger.info("Context compacted: %d -> %d messages", before, after)
         self._emit(
@@ -1126,7 +1135,9 @@ class Agent:
                 "messages_before": before,
                 "messages_after": after,
                 "messages_removed": before - after,
+                "estimated_tokens_before": tokens_before,
                 "estimated_tokens_after": manager.estimate_state_tokens(self.state),
+                "duration_ms": duration_ms,
             },
         )
 
@@ -1149,6 +1160,8 @@ class Agent:
         ``reasoning_effort`` request option only when the model supports it;
         see :meth:`_supports_effort`.
         """
+        if self.validate_context:
+            self._check_context_integrity()
         system, messages = self.state.for_llm()
         if system_append:
             system = f"{system}\n\n{system_append}" if system else system_append
@@ -1183,6 +1196,23 @@ class Agent:
             final = LLMResponse(content="", stop_reason="end_turn")
         self._record_usage(final)
         return final
+
+    def _check_context_integrity(self) -> list[str]:
+        """Validate conversation-history integrity before an LLM call.
+
+        Emits ``context.integrity_failed`` (never mutates the state) when the
+        history violates the tool call/result invariants — a safety net so a
+        corrupted history surfaces loudly instead of as a cryptic provider 400.
+        """
+        problems = validate_state(self.state)
+        if problems:
+            redacted = [redact_secrets(problem) for problem in problems]
+            self._emit(
+                "context.integrity_failed",
+                {"problems": redacted, "count": len(redacted)},
+            )
+            logger.warning("Context integrity check failed: %s", "; ".join(redacted))
+        return problems
 
     def _supports_effort(self) -> bool:
         """Whether the bound client takes a per-request ``reasoning_effort``.

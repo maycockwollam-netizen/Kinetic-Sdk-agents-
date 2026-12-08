@@ -525,6 +525,8 @@ class SimpleTruncateContextManager(ContextManager):
         tool_output_compressor: ToolOutputCompressor | None = None,
         tail_token_budget: float | None = None,
         keep_user_messages: bool = True,
+        output_token_reserve: int = 0,
+        system_token_reserve: int = 0,
     ) -> None:
         if keep_last_tool_results < 0:
             raise ValueError("keep_last_tool_results must be >= 0")
@@ -536,10 +538,14 @@ class SimpleTruncateContextManager(ContextManager):
             raise ValueError("max_tool_result_chars must be >= 100 or None")
         if tail_token_budget is not None and not 0 < tail_token_budget <= 1:
             raise ValueError("tail_token_budget must be in (0, 1] or None")
+        if output_token_reserve < 0 or system_token_reserve < 0:
+            raise ValueError("token reserves must be non-negative")
         self.keep_last_tool_results = keep_last_tool_results
         self.safety_threshold = safety_threshold
         self.chars_per_token = chars_per_token
         self.token_counter = token_counter
+        self.output_token_reserve = output_token_reserve
+        self.system_token_reserve = system_token_reserve
         #: When set, every kept ``tool_result`` whose text exceeds this many
         #: characters is cut to head + marker + tail. This is what saves a
         #: conversation whose protected tail alone overflows the window
@@ -559,15 +565,25 @@ class SimpleTruncateContextManager(ContextManager):
     # --- ContextManager interface ---------------------------------------
 
     def should_compact(self, state: ConversationState, model_context_limit: int) -> bool:
-        """True when the estimate crosses ``safety_threshold`` of the limit."""
+        """True when the estimate crosses ``safety_threshold`` of the limit.
+
+        ``output_token_reserve`` + ``system_token_reserve`` are subtracted
+        from the model window first, so compaction triggers EARLIER — before
+        the input history plus the (unestimated) output/system budget could
+        overflow the provider window.
+        """
         if model_context_limit <= 0:
             raise ValueError("model_context_limit must be positive")
         self._budget_context_limit = model_context_limit
+        effective = max(
+            0,
+            model_context_limit - self.output_token_reserve - self.system_token_reserve,
+        )
         if self.budget is not None:
             counts = self._budget_token_counts(state)
-            allocations = self._budget_allocations(model_context_limit)
+            allocations = self._budget_allocations(effective)
             return any(counts[name] >= allocations[name] for name in counts)
-        budget = model_context_limit * self.safety_threshold
+        budget = effective * self.safety_threshold
         return self.estimate_state_tokens(state) >= budget
 
     def compact(self, state: ConversationState) -> ConversationState:

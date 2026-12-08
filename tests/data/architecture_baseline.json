@@ -2,6 +2,7 @@
   "cross_engine_internal_imports": [
     "agent.agent -> kinetic_sdk.context.injection",
     "agent.agent -> kinetic_sdk.context.manager",
+    "agent.agent -> kinetic_sdk.context.validation",
     "agent.agent -> kinetic_sdk.conversation.state",
     "agent.agent -> kinetic_sdk.conversation.store",
     "agent.agent -> kinetic_sdk.hooks.base",
@@ -18,6 +19,7 @@
     "agent.agent -> kinetic_sdk.security.redact",
     "agent.async_agent -> kinetic_sdk.context.injection",
     "agent.async_agent -> kinetic_sdk.context.manager",
+    "agent.async_agent -> kinetic_sdk.context.validation",
     "agent.async_agent -> kinetic_sdk.conversation.state",
     "agent.async_agent -> kinetic_sdk.conversation.store",
     "agent.async_agent -> kinetic_sdk.hooks.base",
@@ -272,10 +274,14 @@
       "SimpleTruncateContextManager",
       "SummarizingContextManager",
       "ProviderTokenCounter",
+      "RustTokenCounter",
       "TiktokenCounter",
+      "default_token_counter",
       "ToolOutputCompressor",
       "InjectionGuard",
-      "estimate_tokens"
+      "estimate_tokens",
+      "validate_messages",
+      "validate_state"
     ],
     "conversation": [
       "CheckpointError",
