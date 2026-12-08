@@ -11,6 +11,11 @@ import urllib.request
 import pytest
 
 from kinetic_sdk.agent.agent import Agent
+from kinetic_sdk.docker import (
+    SandboxWrapperError,
+    docker_exec_wrapper,
+    docker_run_wrapper,
+)
 from kinetic_sdk.eval import (
     EvalCase,
     EvalRunner,
@@ -21,11 +26,6 @@ from kinetic_sdk.eval import (
 from kinetic_sdk.files import FileTool
 from kinetic_sdk.security.policy import PermissivePolicy
 from kinetic_sdk.server import AgentServer
-from kinetic_sdk.terminal.docker import (
-    SandboxWrapperError,
-    docker_exec_wrapper,
-    docker_run_wrapper,
-)
 from kinetic_sdk.terminal.tool import TerminalTool
 from kinetic_sdk.testing import MockLLMClient, text_response, tool_response
 from kinetic_sdk.workspace import RemoteAPIWorkspace, Workspace

@@ -1,6 +1,6 @@
 """``DockerWorkspace``: run/read/write inside a Docker container.
 
-Two modes, matching the two wrappers already in ``terminal/docker.py``:
+Two modes, matching the two wrappers already in ``kinetic_sdk.docker``:
 
 * ``exec`` mode (persistent container you started yourself) — supports
   ``read_text``/``write_text`` by shelling out (``cat`` / ``sh -c 'echo ... >
@@ -26,7 +26,7 @@ import subprocess
 import time
 from shlex import quote
 
-from kinetic_sdk.terminal.docker import docker_exec_wrapper, docker_run_wrapper
+from kinetic_sdk.docker import docker_exec_wrapper, docker_run_wrapper
 from kinetic_sdk.workspace.base import CommandResult, WorkspaceBase, WorkspaceError
 from kinetic_sdk.workspace.manager import PathTraversalError
 
@@ -46,7 +46,7 @@ class DockerWorkspace(WorkspaceBase):
         volumes: Optional bind mounts (``"src:dst"``) for ``run`` mode.
         env: Optional environment passthrough for ``run`` mode.
         network: Network mode for ``run`` mode (defaults to ``"none"``, same
-            as :func:`~kinetic_sdk.terminal.docker.docker_run_wrapper`).
+            as :func:`~kinetic_sdk.docker.docker_run_wrapper`).
         tmpfs: Optional tmpfs mount specifications for ``run`` mode; omitted
             values use the wrapper's writable ``/tmp`` default.
         allow_unsafe_mounts: Whether ``run`` mode may mount sensitive host

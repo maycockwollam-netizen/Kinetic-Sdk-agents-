@@ -194,8 +194,7 @@
     "workflow -> kinetic_sdk.subagent.pool",
     "workflow -> kinetic_sdk.subagent.recruiter",
     "workflow -> kinetic_sdk.subagent.review",
-    "workflows.presets -> kinetic_sdk.agent.agent",
-    "workspace.docker_workspace -> kinetic_sdk.terminal.docker"
+    "workflows.presets -> kinetic_sdk.agent.agent"
   ],
   "public_api": {
     "<root>": [
@@ -293,6 +292,11 @@
       "state_to_dict",
       "fork_store",
       "rewind_state"
+    ],
+    "docker": [
+      "SandboxWrapperError",
+      "docker_exec_wrapper",
+      "docker_run_wrapper"
     ],
     "eval": [
       "CaseResult",
@@ -670,10 +674,6 @@
       "llm",
       "security",
       "tool"
-    ],
-    [
-      "terminal",
-      "workspace"
     ]
   ]
 }
