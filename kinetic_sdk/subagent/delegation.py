@@ -37,18 +37,17 @@ context.
 from __future__ import annotations
 
 import logging
-import math
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import Enum
-from typing import TYPE_CHECKING, Any, Callable, Iterator
+from typing import TYPE_CHECKING, Any, Callable
 
 from kinetic_sdk.agent import agent_id_for, set_agent_id
 from kinetic_sdk.agent.agent import Agent
 from kinetic_sdk.conversation.state import ConversationState
 from kinetic_sdk.event.bus import Event
-from kinetic_sdk.llm.client import LLMClient, LLMResponse, Message, StreamEvent
+from kinetic_sdk.llm.client import LLMClient
 from kinetic_sdk.subagent.budget import (
     DEFAULT_MAX_CONSECUTIVE_REPEATS,
     RepetitionCircuitBreaker,
@@ -58,6 +57,12 @@ from kinetic_sdk.subagent.exceptions import (
     BudgetExceededError,
     RepetitionLimitError,
     SubagentError,
+)
+from kinetic_sdk.subagent.guard import (  # noqa: F401 - re-exports for backward compat
+    BACK_PRESSURE_AT_REMAINING,
+    BACK_PRESSURE_INSTRUCTION,
+    _GuardedLLMClient,
+    unwrap_guarded_client,
 )
 from kinetic_sdk.subagent.manifest import SubagentSpec
 
@@ -79,31 +84,6 @@ LLMFactory = Callable[[str], LLMClient]
 SubagentFailurePolicy = Callable[
     ["SubagentSpec", "SubagentStatus", str], str | None
 ]
-
-
-def unwrap_guarded_client(client: LLMClient) -> LLMClient:
-    """Strip guard layers from *client* so a client is never charged twice.
-
-    Handles a :class:`_GuardedLLMClient` directly and any wrapper exposing an
-    ``inner`` / ``_inner`` attribute whose innermost client is a guard (e.g.
-    the pool's ``_SerializedLLMClient`` wrapping an already-guarded parent
-    client). Used before wrapping a fresh guard so ``charge_root_tool_calls``
-    + delegation don't double-count tool calls into the shared
-    ``SpawnBudget``.
-    """
-    seen: set[int] = set()
-    while True:
-        if isinstance(client, _GuardedLLMClient):
-            client = client.inner  # type: ignore[assignment]
-            continue
-        inner = getattr(client, "inner", None)
-        if inner is None:
-            inner = getattr(client, "_inner", None)
-        if isinstance(inner, _GuardedLLMClient) and id(inner) not in seen:
-            seen.add(id(inner))
-            client = inner  # type: ignore[assignment]
-            continue
-        return client
 
 
 def classify_subagent_error(exc: Exception) -> "SubagentStatus":
@@ -175,135 +155,7 @@ class DelegationResult:
     error: str | None = None
 
 
-#: Back-pressure (near-budget) limits on the shared tree budget. When a
-#: sub-agent has at most ``BACK_PRESSURE_AT_REMAINING`` tool calls left, the
-#: guard injects one "wrap up now" coaching turn (see ``_apply_back_pressure``)
-#: so the child lands a best-effort partial result instead of being hard
-#: blocked by ``BudgetExceededError``.
-BACK_PRESSURE_AT_REMAINING = 1
-BACK_PRESSURE_INSTRUCTION = (
-    "Very little tool budget remains for this task. Do NOT request any more "
-    "tools. Stop now and give your best final answer (a partially complete "
-    "answer is acceptable)."
-)
 
-
-class _GuardedLLMClient(LLMClient):
-    """LLM client wrapper charging tool calls to the budget + breaker.
-
-    Counts calls the model REQUESTS (not just ones the policy later lets
-    execute): the LLM turn has already cost money either way, and a denied
-    call in a loop is still runaway behaviour worth stopping. The raises
-    happen inside ``chat`` — a call path ``Agent.run`` re-raises rather
-    than converts to a ``ToolResult`` — which is what makes the guardrails
-    fail-fast.
-    """
-
-    def __init__(
-        self,
-        inner: LLMClient,
-        *,
-        budget: SpawnBudget,
-        breaker: RepetitionCircuitBreaker,
-        agent_id: str,
-    ) -> None:
-        self._inner = inner
-        self._budget = budget
-        self._breaker = breaker
-        self._agent_id = agent_id
-        self._back_pressure_sent = False
-        # Plain attribute (not a property) so the guard stays assignment-
-        # compatible with the writeable ``model`` attribute on LLMClient.
-        self.model = getattr(inner, "model", "unknown")
-
-    def _apply_back_pressure(self, messages: list[Message], tools: list[Any] | None) -> list[Message]:
-        """Nudge the model to wrap up when the shared budget is nearly gone.
-
-        Rather than letting the model request more tool calls until the budget
-        trips (a hard ``BudgetExceededError`` that returns no partial result),
-        the guard injects ONE coaching user turn when at most
-        :data:`BACK_PRESSURE_AT_REMAINING` tool calls remain. A real model
-        usually stops and yields a best-effort partial answer; the injected
-        message is deliberately NOT persisted to ``ConversationState`` (it
-        only steers the current turn).
-        """
-        if tools is None or self._back_pressure_sent:
-            return messages
-        if self._budget.remaining > BACK_PRESSURE_AT_REMAINING:
-            return messages
-        self._back_pressure_sent = True
-        return [*messages, {"role": "user", "content": BACK_PRESSURE_INSTRUCTION}]
-
-    @property
-    def inner(self) -> LLMClient:
-        """The wrapped client (escape hatch for provider-specific access)."""
-        return self._inner
-
-    def chat(
-        self,
-        messages: list[Message],
-        tools: list[dict[str, Any]] | None = None,
-        system: str | None = None,
-        **kwargs: Any,
-    ) -> LLMResponse:
-        response = self._inner.chat(
-            self._apply_back_pressure(messages, tools),
-            tools=tools,
-            system=system,
-            **kwargs,
-        )
-        for call in response.tool_calls:
-            self._budget.record_tool_call(self._agent_id, call.name)
-            self._breaker.record(call.name, call.arguments)
-        # Charge token usage if available.
-        if response.usage:
-            inp = response.usage.get("input_tokens", 0)
-            out = response.usage.get("output_tokens", 0)
-            if inp + out > 0:
-                self._budget.record_token_usage(self._agent_id, inp + out)
-            cost = response.usage.get("cost_usd")
-            if (
-                isinstance(cost, (int, float))
-                and not isinstance(cost, bool)
-                and math.isfinite(float(cost))
-                and cost > 0
-            ):
-                self._budget.record_cost(self._agent_id, float(cost))
-        return response
-
-    def chat_stream(
-        self,
-        messages: list[Message],
-        tools: list[dict[str, Any]] | None = None,
-        system: str | None = None,
-        **kwargs: Any,
-    ) -> Iterator[StreamEvent]:
-        """Yield the inner stream and charge completed tool calls at ``done``."""
-        for event in self._inner.chat_stream(
-            self._apply_back_pressure(messages, tools),
-            tools=tools,
-            system=system,
-            **kwargs,
-        ):
-            if event.type == "done" and isinstance(event.delta, LLMResponse):
-                for call in event.delta.tool_calls:
-                    self._budget.record_tool_call(self._agent_id, call.name)
-                    self._breaker.record(call.name, call.arguments)
-                # Charge token usage from the final response.
-                if event.delta.usage:
-                    inp = event.delta.usage.get("input_tokens", 0)
-                    out = event.delta.usage.get("output_tokens", 0)
-                    if inp + out > 0:
-                        self._budget.record_token_usage(self._agent_id, inp + out)
-                    cost = event.delta.usage.get("cost_usd")
-                    if (
-                        isinstance(cost, (int, float))
-                        and not isinstance(cost, bool)
-                        and math.isfinite(float(cost))
-                        and cost > 0
-                    ):
-                        self._budget.record_cost(self._agent_id, float(cost))
-            yield event
 
 
 def _audit_spawn(
