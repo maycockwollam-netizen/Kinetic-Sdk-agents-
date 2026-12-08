@@ -38,14 +38,13 @@ from __future__ import annotations
 
 import logging
 import math
-import threading
 import uuid
-import weakref
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import Enum
 from typing import TYPE_CHECKING, Any, Callable, Iterator
 
+from kinetic_sdk.agent import agent_id_for, set_agent_id
 from kinetic_sdk.agent.agent import Agent
 from kinetic_sdk.conversation.state import ConversationState
 from kinetic_sdk.event.bus import Event
@@ -120,27 +119,9 @@ def classify_subagent_error(exc: Exception) -> "SubagentStatus":
         return SubagentStatus.REPETITION_LIMIT
     return SubagentStatus.ERROR
 
-#: Stable ids for agents participating in delegation (the audit trail uses
-#: them to reconstruct the parent/child tree). Keyed by identity; entries
-#: die with their agent.
-_AGENT_IDS: "weakref.WeakKeyDictionary[Agent, str]" = weakref.WeakKeyDictionary()
-_AGENT_IDS_LOCK = threading.Lock()
-
-
-def agent_id_for(agent: Agent) -> str:
-    """Return the stable delegation id of *agent*, minting one on first use.
-
-    The id is what ``subagent_spawn`` audit entries record as
-    ``parent_agent_id`` / ``agent_id`` — the only evidence needed to rebuild
-    the delegation tree after the fact.
-    """
-    with _AGENT_IDS_LOCK:
-        known = _AGENT_IDS.get(agent)
-        if known is None:
-            known = uuid.uuid4().hex
-            _AGENT_IDS[agent] = known
-        return known
-
+#: ``agent_id_for`` lives in the Agent Engine (kinetic_sdk.agent.identity) and
+#: is re-exported through this module for backward compatibility. Delegation
+#: ids are what the audit trail records as ``parent_agent_id`` / ``agent_id``.
 
 #: Parent-visible outcome of a sub-agent delegation. Sub-agents with a
 #: ``result_schema`` may signal ``needs_more_info`` / ``out_of_scope`` by
@@ -513,8 +494,7 @@ def spawn_subagent(
     for clone in file_tool_clones:
         clone.bind(sub_agent)
 
-    with _AGENT_IDS_LOCK:
-        _AGENT_IDS[sub_agent] = agent_id
+    set_agent_id(sub_agent, agent_id)
     _audit_spawn(
         parent_agent,
         spec,

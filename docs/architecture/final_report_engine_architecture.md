@@ -55,7 +55,8 @@ home của answer-verification; governance tests + `scripts/architecture_governa
 **Kết quả:** đồ thị import-time (top-level) giờ là **DAG — 0 SCC**.
 Governance giờ phát hiện cycle trên đồ thị import-time (chuẩn định nghĩa
 circular-dependency risk). Baseline: **SCC = 0**, **cross-engine internal
-imports = 188** (giảm từ 260 ban đầu / 195 sau Phase 3).
+imports = 186** (giảm từ 260 ban đầu / 195 sau Phase 3). Sau Phase 4b:
+`files` đã **cô lập hoàn toàn khỏi subagent** (`agent_id_for` → `agent/identity.py`).
 
 ## 7. Public API compatibility
 
@@ -135,7 +136,8 @@ Phase 4/5 bổ sung:
    trong hàm).
 2. Consolidate tiếp: checkpoint 2 nơi (`conversation/checkpoint` vs
    `replay/checkpoint`); docker còn dùng ở `plugin/docker_loader`.
-3. Cân đối map `files → agent_id_for` (deferred) nếu muốn files cô lập hoàn toàn.
+3. `files` đã cô lập hoàn toàn khỏi `subagent` (đã di `agent_id_for` →
+   `agent/identity.py`, Phase 4b).
 
 ---
 
