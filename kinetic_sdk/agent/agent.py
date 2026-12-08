@@ -21,8 +21,6 @@ to each step without coupling to the agent internals.
 
 from __future__ import annotations
 
-import hashlib
-import inspect
 import json
 import logging
 import os
@@ -37,10 +35,23 @@ from dataclasses import replace
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, Iterable, Literal
 
-from kinetic_sdk.agent.budget import RunBudget, RunBudgetExceeded
+from kinetic_sdk.agent.budget import RunBudget
 from kinetic_sdk.agent.classifier import DefaultClassifier, TaskClassifier
 from kinetic_sdk.agent.effort import Effort, EffortContext, EffortPolicy
 from kinetic_sdk.agent.modes import AgentMode
+from kinetic_sdk.agent.orchestrator import (
+    accepts_idempotency_key,
+    assistant_content,
+    budget_check,
+    first_user_message,
+    format_tool_output,
+    idempotency_key,
+    needs_idempotency_key,
+    preview,
+    system_prompt_append,
+    tool_output_for_state,
+    verification_problems,
+)
 from kinetic_sdk.agent.planning import AnswerVerifier, Plan, PlanStrategy
 from kinetic_sdk.agent.result import AgentResult
 from kinetic_sdk.agent.structured import (
@@ -80,7 +91,7 @@ from kinetic_sdk.security.policy import (
     PermissionPolicy,
 )
 from kinetic_sdk.security.redact import redact_secrets
-from kinetic_sdk.tool.base import Tool, ToolFailureCategory, ToolResult, ToolRiskLevel
+from kinetic_sdk.tool.base import Tool, ToolFailureCategory, ToolResult
 from kinetic_sdk.tool.validation import validate_tool_input
 from kinetic_sdk.verify import VerificationEvidence, verification_schema
 
@@ -1064,10 +1075,7 @@ class Agent:
 
     def _first_user_message(self) -> str | None:
         """Return the most recent user text message, if any (for re-runs)."""
-        for msg in reversed(self.state.messages):
-            if msg.get("role") == "user" and isinstance(msg.get("content"), str):
-                return msg["content"]
-        return None
+        return first_user_message(self.state)
 
     def _maybe_compact_context(self) -> None:
         """Compact the history before an LLM call when over the threshold.
@@ -1203,18 +1211,7 @@ class Agent:
         return "break"
 
     def _verification_problems(self) -> list[str]:
-        evidence = self.verification_evidence
-        if evidence is None:
-            return ["missing verification evidence"]
-        problems: list[str] = []
-        if not evidence.changed_files:
-            problems.append("changed_files is empty")
-        if not evidence.commands_run:
-            problems.append("commands_run is empty")
-        passing = {"passed", "pass", "ok", "success", "green"}
-        if not any(str(v).lower() in passing for v in evidence.test_results.values()):
-            problems.append("no successful test result")
-        return problems
+        return verification_problems(self.verification_evidence)
 
     def _create_plan(self, user_message: str | None) -> Plan | None:
         """Create one opt-in plan, failing open if an extension is unhealthy."""
@@ -1355,14 +1352,10 @@ class Agent:
         ``None`` when the next call may proceed. The exception raised by
         :meth:`RunBudget.check` never escapes the loop.
         """
-        if self.run_budget is None:
-            return None
-        try:
-            self.run_budget.check()
-            return None
-        except RunBudgetExceeded as exc:
-            self._emit("agent.budget_exceeded", self.run_budget.details())
-            return f"Run stopped: budget exceeded ({exc})."
+        details, stop_text = budget_check(self.run_budget)
+        if stop_text is not None:
+            self._emit("agent.budget_exceeded", details or {})
+        return stop_text
 
     def _record_usage(self, response: LLMResponse) -> None:
         """Fold one LLM turn's usage into the agent total + emit a delta."""
@@ -1407,22 +1400,9 @@ class Agent:
     def _assistant_content(self, response: LLMResponse) -> Any:
         """Build the assistant message ``content`` to store in history.
 
-        Reproduces Anthropic's content-block shape so the history can be
-        replayed to the model verbatim: text blocks + tool_use blocks.
+        Delegates to the shared :func:`kinetic_sdk.agent.orchestrator`.
         """
-        blocks: list[dict[str, Any]] = []
-        if response.content:
-            blocks.append({"type": "text", "text": response.content})
-        for call in response.tool_calls:
-            blocks.append(
-                {
-                    "type": "tool_use",
-                    "id": call.id,
-                    "name": call.name,
-                    "input": call.arguments,
-                }
-            )
-        return blocks if blocks else response.content
+        return assistant_content(response)
 
     def _execute_tool_calls(self, calls: list[ToolCall]) -> bool:
         """Execute each tool call in order and append results to the state.
@@ -1647,17 +1627,7 @@ class Agent:
 
     def _system_prompt_append(self, results: list[HookResult]) -> str | None:
         """Collect request-local system-prompt additions from LLM hooks."""
-        additions = [
-            result.modified_context["system_prompt"]
-            for result in results
-            if isinstance(result, HookResult)
-            and result.modified_context
-            and isinstance(result.modified_context.get("system_prompt"), str)
-            and result.modified_context["system_prompt"].strip()
-        ]
-        if self.plan is not None:
-            additions.insert(0, self.plan.to_prompt())
-        return "\n\n".join(additions) or None
+        return system_prompt_append(results, self.plan)
 
     def _execute_one(self, call: ToolCall) -> ToolResult:
         """Dispatch a single tool call, gated by hooks + permission policy.
@@ -1898,20 +1868,14 @@ class Agent:
 
     @staticmethod
     def _accepts_idempotency_key(tool: Tool) -> bool:
-        return "idempotency_key" in inspect.signature(tool.execute).parameters
+        return accepts_idempotency_key(tool)
 
     @staticmethod
     def _needs_idempotency_key(tool: Tool) -> bool:
-        return tool.risk_level in {ToolRiskLevel.WRITE, ToolRiskLevel.DESTRUCTIVE}
+        return needs_idempotency_key(tool)
 
     def _idempotency_key(self, tool: Tool, arguments: dict[str, Any]) -> str:
-        payload = json.dumps(
-            {"tool": tool.name, "arguments": arguments, "run_id": self._run_id},
-            sort_keys=True,
-            default=str,
-            separators=(",", ":"),
-        )
-        return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+        return idempotency_key(tool, arguments, self._run_id)
 
     def _trigger_hooks(self, point: HookPoint, context: HookContext) -> list[HookResult]:
         """Run the hooks registered for *point*, or nothing when unconfigured."""
@@ -2045,26 +2009,16 @@ class Agent:
     @staticmethod
     def _format_tool_output(result: ToolResult) -> str:
         """Serialise a ToolResult to a string the model can read back."""
-        if result.is_error:
-            return json.dumps({"error": result.error})
-        payload = result.output
-        try:
-            return json.dumps(payload) if not isinstance(payload, str) else payload
-        except (TypeError, ValueError):
-            return str(payload)
+        return format_tool_output(result)
 
     def _tool_output_for_state(self, call: ToolCall, result: ToolResult) -> str:
         """Format and structurally fence external tool output before storage."""
-        output = self._format_tool_output(result)
-        if self.injection_guard is not None:
-            return self.injection_guard.wrap(output, f"tool:{call.name}")
-        return output
+        return tool_output_for_state(call, result, self.injection_guard)
 
     @staticmethod
     def _preview(value: Any, limit: int = 200) -> str:
         """Truncate a value to a short string for event payloads/logs."""
-        s = str(value)
-        return s if len(s) <= limit else s[:limit] + "..."
+        return preview(value, limit)
 
     @property
     def run_id(self) -> str | None:
