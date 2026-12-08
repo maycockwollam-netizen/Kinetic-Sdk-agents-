@@ -15,9 +15,8 @@ from __future__ import annotations
 import concurrent.futures
 from typing import Any, Callable
 
-from kinetic_sdk.llm.retry_policy import tool_is_idempotent
 from kinetic_sdk.security.policy import PermissionDecision, PermissionPolicy
-from kinetic_sdk.tool.base import Tool, ToolResult
+from kinetic_sdk.tool.base import Tool, ToolResult, tool_is_idempotent
 from kinetic_sdk.tool.validation import validate_tool_input
 
 

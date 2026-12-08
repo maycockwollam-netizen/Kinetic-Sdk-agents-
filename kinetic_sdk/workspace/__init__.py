@@ -11,6 +11,15 @@ touching agent code.
 
 from kinetic_sdk.workspace.base import CommandResult, WorkspaceBase, WorkspaceError
 from kinetic_sdk.workspace.docker_workspace import DockerWorkspace
+from kinetic_sdk.workspace.filelock import (
+    DEFAULT_LOCK_LEASE_SECONDS,
+    FileLock,
+    FileLockError,
+    FileLockInfo,
+    FileLockOwnershipError,
+    FileLockRegistry,
+    FileLockTimeoutError,
+)
 from kinetic_sdk.workspace.k8s_workspace import KubernetesWorkspace
 from kinetic_sdk.workspace.manager import LocalWorkspace, PathTraversalError, Workspace
 from kinetic_sdk.workspace.remote import RemoteAPIWorkspace
@@ -25,4 +34,11 @@ __all__ = [
     "DockerWorkspace",
     "KubernetesWorkspace",
     "RemoteAPIWorkspace",
+    "FileLock",
+    "FileLockInfo",
+    "FileLockRegistry",
+    "FileLockError",
+    "FileLockOwnershipError",
+    "FileLockTimeoutError",
+    "DEFAULT_LOCK_LEASE_SECONDS",
 ]

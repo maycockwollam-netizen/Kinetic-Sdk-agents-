@@ -10,8 +10,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Callable
 
-from kinetic_sdk.subagent.filelock import FileLockRegistry
 from kinetic_sdk.tool.base import Tool, ToolResult, ToolRiskLevel
+from kinetic_sdk.workspace import FileLockRegistry
 from kinetic_sdk.workspace.base import WorkspaceBase, WorkspaceError
 
 try:

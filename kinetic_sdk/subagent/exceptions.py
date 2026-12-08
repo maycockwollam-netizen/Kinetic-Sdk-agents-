@@ -41,16 +41,14 @@ class RepetitionLimitError(SubagentError):
     """
 
 
-class FileLockError(SubagentError):
-    """Base class for sub-agent file-coordination failures."""
-
-
-class FileLockTimeoutError(FileLockError, TimeoutError):
-    """A file remained owned by another agent until the wait expired."""
-
-
-class FileLockOwnershipError(FileLockError):
-    """An agent attempted to release or renew a lock it does not own."""
+# File-lock exceptions moved to the Workspace Engine (kinetic_sdk.workspace);
+# re-exported here for backward compatibility. They no longer subclass
+# SubagentError — locking is a workspace concern, not a subagent concern.
+from kinetic_sdk.workspace import (  # noqa: E402, F401
+    FileLockError,
+    FileLockOwnershipError,
+    FileLockTimeoutError,
+)
 
 
 class TokenExceededError(SubagentError):

@@ -28,9 +28,8 @@ from kinetic_sdk.files.snapshots import (
     SnapshotStoreError,
     is_internal_snapshot_path,
 )
-from kinetic_sdk.subagent.exceptions import FileLockTimeoutError
-from kinetic_sdk.subagent.filelock import FileLockRegistry
 from kinetic_sdk.tool.base import Tool, ToolResult, ToolRiskLevel
+from kinetic_sdk.workspace import FileLockRegistry, FileLockTimeoutError
 from kinetic_sdk.workspace.base import WorkspaceBase, WorkspaceError
 
 if TYPE_CHECKING:  # pragma: no cover - typing only

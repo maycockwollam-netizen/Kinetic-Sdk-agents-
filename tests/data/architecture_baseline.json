@@ -78,17 +78,12 @@
     "eval.runner -> kinetic_sdk.observability.trace",
     "files.history -> kinetic_sdk.agent.agent",
     "files.history -> kinetic_sdk.subagent.delegation",
-    "files.history -> kinetic_sdk.subagent.exceptions",
-    "files.history -> kinetic_sdk.subagent.filelock",
     "files.history -> kinetic_sdk.workspace.base",
-    "files.patch -> kinetic_sdk.subagent.filelock",
     "files.patch -> kinetic_sdk.workspace.base",
     "files.search -> kinetic_sdk.workspace.base",
     "files.snapshots -> kinetic_sdk.workspace.base",
     "files.tool -> kinetic_sdk.agent.agent",
     "files.tool -> kinetic_sdk.subagent.delegation",
-    "files.tool -> kinetic_sdk.subagent.exceptions",
-    "files.tool -> kinetic_sdk.subagent.filelock",
     "files.tool -> kinetic_sdk.workspace.base",
     "git.tool -> kinetic_sdk.security.redact",
     "hooks.base -> kinetic_sdk.llm.client",
@@ -167,7 +162,6 @@
     "subagent.delegation -> kinetic_sdk.conversation.state",
     "subagent.delegation -> kinetic_sdk.files.tool",
     "subagent.delegation -> kinetic_sdk.llm.client",
-    "subagent.filelock -> kinetic_sdk.workspace.manager",
     "subagent.manifest -> kinetic_sdk.skills.exceptions",
     "subagent.manifest -> kinetic_sdk.skills.skill",
     "subagent.orchestrator -> kinetic_sdk.agent.agent",
@@ -184,7 +178,6 @@
     "testing.assertions -> kinetic_sdk.observability.trace",
     "testing.async_mocks -> kinetic_sdk.llm.client",
     "testing.mocks -> kinetic_sdk.llm.client",
-    "tool.registry -> kinetic_sdk.llm.retry_policy",
     "tool.registry -> kinetic_sdk.security.policy",
     "web.tool -> kinetic_sdk.security.redact",
     "workflow -> kinetic_sdk.agent.agent",
@@ -657,23 +650,15 @@
       "LocalWorkspace",
       "DockerWorkspace",
       "KubernetesWorkspace",
-      "RemoteAPIWorkspace"
+      "RemoteAPIWorkspace",
+      "FileLock",
+      "FileLockInfo",
+      "FileLockRegistry",
+      "FileLockError",
+      "FileLockOwnershipError",
+      "FileLockTimeoutError",
+      "DEFAULT_LOCK_LEASE_SECONDS"
     ]
   },
-  "sccs": [
-    [
-      "<root>",
-      "agent",
-      "context",
-      "files",
-      "memory",
-      "replay",
-      "subagent"
-    ],
-    [
-      "llm",
-      "security",
-      "tool"
-    ]
-  ]
+  "sccs": []
 }
