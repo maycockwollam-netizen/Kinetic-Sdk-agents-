@@ -602,6 +602,7 @@ class SimpleTruncateContextManager(ContextManager):
         dangling tool references, so violating this would fail the next LLM
         call outright.
         """
+        self._last_truncated_count = 0
         messages = state.messages
         if self.budget is not None and self._budget_context_limit is not None:
             # Tool logs are independent evidence and can be reduced without
@@ -739,6 +740,14 @@ class SimpleTruncateContextManager(ContextManager):
             ):
                 out.append(msg)
                 continue
+            self._last_truncated_count += sum(
+                1
+                for b in content
+                if isinstance(b, dict)
+                and b.get("type") == "tool_result"
+                and isinstance(b.get("content"), str)
+                and len(b["content"]) > self.max_tool_result_chars
+            )
             new_content = [
                 self._truncate_block(b) if isinstance(b, dict) else b
                 for b in content

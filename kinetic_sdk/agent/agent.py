@@ -352,6 +352,8 @@ class Agent:
         #: before each LLM call and emits ``context.integrity_failed`` (never
         #: silently mutates) if a corrupted tool call/result pairing is found.
         self.validate_context = validate_context
+        #: Cumulative count of integrity-validation failures (observability).
+        self._context_integrity_failures = 0
         self.permission_policy: PermissionPolicy = (
             permission_policy if permission_policy is not None else AllowListPolicy()
         )
@@ -1138,6 +1140,7 @@ class Agent:
                 "estimated_tokens_before": tokens_before,
                 "estimated_tokens_after": manager.estimate_state_tokens(self.state),
                 "duration_ms": duration_ms,
+                "tool_results_truncated": getattr(manager, "_last_truncated_count", 0),
             },
         )
 
@@ -1206,10 +1209,15 @@ class Agent:
         """
         problems = validate_state(self.state)
         if problems:
+            self._context_integrity_failures += 1
             redacted = [redact_secrets(problem) for problem in problems]
             self._emit(
                 "context.integrity_failed",
-                {"problems": redacted, "count": len(redacted)},
+                {
+                    "problems": redacted,
+                    "count": len(redacted),
+                    "total_failures": self._context_integrity_failures,
+                },
             )
             logger.warning("Context integrity check failed: %s", "; ".join(redacted))
         return problems

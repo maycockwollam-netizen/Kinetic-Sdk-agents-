@@ -170,6 +170,65 @@ def test_agent_valid_history_no_integrity_event():
     assert agent.observability_logger.get_events("context.integrity_failed") == []
 
 
+# --- GĐ5 regression scenarios ----------------------------------------------
+
+
+def test_budget_exhausted_triggers_compaction():
+    limit = 10_000
+    state = _state_with_estimated_tokens(9_000)  # > 80% of the window
+    manager = SimpleTruncateContextManager()
+    assert manager.should_compact(state, limit) is True
+
+
+def test_compaction_preserves_parallel_group_integrity():
+    from kinetic_sdk.context import SimpleTruncateContextManager
+
+    state = ConversationState(system_prompt="sys")
+    state.messages.append(_user("task"))
+    # A middle span to elide, then a protected parallel tail group.
+    for i in range(10):
+        state.messages.append(_user(f"filler {i}"))
+    state.messages.append(
+        {
+            "role": "assistant",
+            "content": [
+                {"type": "tool_use", "id": "a", "name": "t", "input": {}},
+                {"type": "tool_use", "id": "b", "name": "t", "input": {}},
+            ],
+        }
+    )
+    state.messages.append(_tool_result_msg("a"))
+    state.messages.append(_tool_result_msg("b"))
+    manager = SimpleTruncateContextManager(keep_last_tool_results=5)
+    compacted = manager.compact(state)
+    assert validate_messages(compacted.messages) == []
+    # The parallel group (a+b) survived compaction intact.
+    from kinetic_sdk.context.validation import _tool_result_ids, _tool_use_ids
+
+    uses = {i for m in compacted.messages for i in _tool_use_ids(m)}
+    results = {i for m in compacted.messages for i in _tool_result_ids(m)}
+    assert {"a", "b"} <= uses
+    assert {"a", "b"} <= results
+
+
+def test_summarizer_failure_falls_back_to_truncation():
+    from kinetic_sdk.context import SummarizingContextManager
+
+    class _BoomSummarizer:
+        def summarize(self, messages):  # pragma: no cover - always raises
+            raise RuntimeError("provider down")
+
+    state = ConversationState(system_prompt="sys")
+    state.messages.append(_user("task"))
+    for i in range(8):
+        state.messages.append(_user(f"history {i}"))
+
+    manager = SummarizingContextManager(summarizer=_BoomSummarizer())
+    compacted = manager.compact(state)
+    # Compaction must succeed (safe truncation fallback), not crash.
+    assert compacted.messages, "fallback must still produce a valid history"
+
+
 # --- default token counter --------------------------------------------------
 
 
