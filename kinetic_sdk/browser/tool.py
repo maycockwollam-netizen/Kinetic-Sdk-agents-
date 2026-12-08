@@ -19,6 +19,7 @@ from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
 from urllib.request import url2pathname
 
+from kinetic_sdk.browser.egress import ControlledEgressProxy, EgressProxyEvent
 from kinetic_sdk.conversation.state import ConversationState
 from kinetic_sdk.llm.client import LLMClient, Message
 from kinetic_sdk.secret.value import SecretValue
@@ -342,12 +343,15 @@ class BrowserTool(Tool):
         download_policy: DownloadPolicy | None = None,
         network_policy: NetworkPolicy | None = None,
         security_mode: str = "restricted",
+        egress_proxy: ControlledEgressProxy | None = None,
     ) -> None:
         self.workspace = workspace
         self.download_policy = download_policy or DownloadPolicy()
         if network_policy is None:
             network_policy = self._default_network_policy(security_mode)
         self.network_policy = network_policy
+        #: Optional CONNECT egress proxy for connection-level enforcement.
+        self._egress_proxy = egress_proxy
         #: Fernet key for ``persist_session`` / ``load_session``. The caller
         #: sources it from a secret registry; the SDK never stores it to disk.
         self._encryption_key = encryption_key
@@ -441,6 +445,39 @@ class BrowserTool(Tool):
         self._tabs = []
         self._active_index = 0
 
+    def _proxy_server(self) -> str | None:
+        """The Chromium ``proxy`` flag for the egress proxy, or ``None``.
+
+        **Fail closed**: when a proxy is configured it is started/wired and must
+        be ready before the browser launches — a missing/broken proxy raises
+        rather than falling back to direct networking.
+        """
+        proxy = self._egress_proxy
+        if proxy is None:
+            return None
+        if not proxy.is_ready(0):
+            try:
+                proxy.start()
+            except Exception as exc:
+                raise ValueError(f"egress proxy failed to start: {exc}") from exc
+        if not proxy.is_ready(1.0):
+            raise ValueError(
+                "egress proxy is not ready; refusing to launch a browser without it"
+            )
+        if not getattr(proxy, "_kinetic_wired", False):
+            caller = proxy._on_event
+            def _hook(ev: EgressProxyEvent) -> None:
+                if caller is not None:
+                    caller(ev)
+                self._security_event(
+                    policy="egress_proxy", resource_type="connection",
+                    decision=ev.decision, reason=ev.reason,
+                    url=f"{ev.hostname}:{ev.port}" if ev.hostname else "",
+                )
+            proxy._on_event = _hook
+            proxy._kinetic_wired = True  # type: ignore[attr-defined]
+        return f"http://{proxy.host}:{proxy.port}"
+
     def _ensure_browser(self) -> Any:
         """Return a live browser, re-launching it if the current one died.
 
@@ -455,6 +492,10 @@ class BrowserTool(Tool):
             except Exception:
                 pass
             self._teardown_browser()
+        # Fail-closed before starting any driver/browser: a required egress
+        # proxy that cannot start must abort here, not spawn a Playwright
+        # driver we would never use (or leak an event loop).
+        proxy = self._proxy_server()  # None or raises
         self._start_playwright()
         browser, mode = self._try_launch_via_workspace()
         if browser is None:
@@ -463,7 +504,12 @@ class BrowserTool(Tool):
                     "sandbox mode is 'required' but the Docker CDP sandbox is "
                     "unavailable; refusing to run an unsandboxed local browser"
                 )
-            browser = self._playwright.chromium.launch(headless=True)
+            launch_kwargs: dict[str, Any] = {"headless": True}
+            if proxy is not None:
+                # bypass="" forces Chromium through the proxy for every
+                # destination (no implicit loopback/metadata direct-bypass).
+                launch_kwargs["proxy"] = {"server": proxy, "bypass": ""}
+            browser = self._playwright.chromium.launch(**launch_kwargs)
             mode = "local"
         self._browser = browser
         self.launch_mode = mode
@@ -549,8 +595,16 @@ class BrowserTool(Tool):
         self._active_index = len(self._tabs) - 1
         return page
 
-    def _active_tab(self) -> _Tab:
-        """The tab state behind the active page (must exist)."""
+    def _active_tab(self, page: Any | None = None) -> _Tab:
+        """The tab state behind the active page.
+
+        If no tab has been registered yet (e.g. after a recovery relaunch) and
+        a page reference is supplied, materialise one so callers never index
+        an empty tab list.
+        """
+        if not self._tabs and page is not None:
+            self._tabs.append(_Tab(page=page))
+            self._active_index = 0
         return self._tabs[self._active_index]
 
     @property
@@ -583,8 +637,15 @@ class BrowserTool(Tool):
         """Wire the egress-policy route handler onto *page*.
 
         Always attached (not just when ``network_block`` is set) so the
-        unified :attr:`network_policy` guards every request the page makes.
+        unified :attr:`network_policy` guards every request the page makes —
+        **unless** a CONNECT egress proxy is configured: Playwright's route
+        interception cannot deliver responses through an HTTP proxy, and the
+        proxy itself enforces the same policy at the connection level (plus
+        DNS-rebinding). Top-level ``navigate`` still applies
+        :meth:`_validate_navigation` before ``goto``.
         """
+        if self._egress_proxy is not None:
+            return
         try:
             page.route(_ANY_URL, self._route_handler)
         except Exception:  # page API may be unavailable on odd backends
@@ -880,7 +941,7 @@ class BrowserTool(Tool):
                 )
                 return ToolResult(error=nav_error)
             page.goto(url)
-            tab = self._active_tab()
+            tab = self._active_tab(page)
             # navigation invalidates any previously annotated SoM on this tab
             self._invalidate_som(tab)
             try:
@@ -1437,7 +1498,7 @@ class BrowserTool(Tool):
             return ToolResult(error=f"annotate_som failed: {exc}")
         if not isinstance(targets, list):
             targets = []
-        tab = self._active_tab()
+        tab = self._active_tab(page)
         tab.som_generation = str(uuid.uuid4())
         tab.som_targets = {
             t["index"]: t
@@ -1462,7 +1523,7 @@ class BrowserTool(Tool):
         index = params.get("index")
         if not isinstance(index, int) or isinstance(index, bool) or index <= 0:
             raise ValueError("index must be a positive integer (see annotate_som)")
-        tab = self._active_tab()
+        tab = self._active_tab(page)
         if tab.som_generation is None or index not in tab.som_targets:
             return ToolResult(
                 error=f"label {index} is stale (re-run annotate_som for current labels)"
@@ -1557,7 +1618,7 @@ class BrowserTool(Tool):
         and stored in ``metadata`` — never in ``output`` — so callers that
         just need DOM facts don't pay token cost.
         """
-        tab = self._active_tab()
+        tab = self._active_tab(page)
         som = [tab.som_targets[i] for i in sorted(tab.som_targets)]
         obs: dict[str, Any] = {
             "tab": self._active_index,
@@ -1659,7 +1720,7 @@ class BrowserTool(Tool):
             return ToolResult(
                 error="no vision_llm configured; vision_action needs a vision model"
             )
-        tab = self._active_tab()
+        tab = self._active_tab(page)
         self._annotate_som(page, params)  # fresh generation for THIS tab
         max_attempts = 2
         last_err = ""

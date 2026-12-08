@@ -2096,6 +2096,19 @@ def test_security_events_capped():
     assert len(tool._security_events) == _MAX_SECURITY_EVENTS
 
 
+def test_egress_proxy_fail_closed_blocks_browser_launch():
+    class BrokenProxy:
+        def is_ready(self, timeout=0):
+            return False
+        def start(self):
+            raise OSError("cannot bind proxy")
+
+    tool = BrowserTool(egress_proxy=BrokenProxy())  # no browser, no fake page
+    result = tool.execute(action="navigate", url="https://public.example.com/x")
+    assert result.is_error
+    assert "egress proxy failed to start" in result.error
+
+
 def test_route_block_events_carry_tab_id():
     tool = _engine_tool([FakePage(), FakePage()])
     tool._active_index = 1
