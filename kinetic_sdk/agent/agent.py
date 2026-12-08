@@ -34,6 +34,12 @@ from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, Iterable, Literal
 
 from kinetic_sdk.agent.budget import RunBudget
+from kinetic_sdk.agent.checkpoint import (
+    checkpoint_runtime_state,
+    restore_checkpoint_runtime_state,
+    save_pending_confirmation_checkpoint,
+    trim_resolved_call,
+)
 from kinetic_sdk.agent.classifier import DefaultClassifier, TaskClassifier
 from kinetic_sdk.agent.effort import Effort, EffortContext, EffortPolicy
 from kinetic_sdk.agent.execution import (
@@ -42,6 +48,19 @@ from kinetic_sdk.agent.execution import (
     record_circuit_result,
     resolve_max_transient_retries,
     resolve_tool_timeout,
+)
+from kinetic_sdk.agent.gating import confirmation_decision, deny_call
+from kinetic_sdk.agent.memory_wiring import (
+    clear_working_memory as _clear_working_memory_impl,
+)
+from kinetic_sdk.agent.memory_wiring import (
+    consolidate_memories as _consolidate_memories_impl,
+)
+from kinetic_sdk.agent.memory_wiring import (
+    recall_memory as _recall_memory_impl,
+)
+from kinetic_sdk.agent.memory_wiring import (
+    store_memory as _store_memory_impl,
 )
 from kinetic_sdk.agent.modes import AgentMode
 from kinetic_sdk.agent.orchestrator import (
@@ -60,16 +79,20 @@ from kinetic_sdk.agent.orchestrator import (
 from kinetic_sdk.agent.planning import AnswerVerifier, Plan, PlanStrategy
 from kinetic_sdk.agent.result import AgentResult
 from kinetic_sdk.agent.structured import (
-    CORRECTION_TEMPLATE,
     DEFAULT_STRUCTURED_RETRIES,
     OUTPUT_SCHEMA_TOOL,
     can_use_output_tool,
-    check_final_answer,
     output_schema_tool_schema,
     output_tool_instruction,
     schema_instruction,
 )
 from kinetic_sdk.agent.stuck_detector import StuckDetector
+from kinetic_sdk.agent.verification import (
+    check_structured as _check_structured_impl,
+)
+from kinetic_sdk.agent.verification import (
+    interpret_verdict as _interpret_verdict_impl,
+)
 from kinetic_sdk.context.injection import InjectionGuard
 from kinetic_sdk.context.manager import (
     ContextManager,
@@ -84,8 +107,8 @@ from kinetic_sdk.hooks.base import HookContext, HookPoint, HookResult
 from kinetic_sdk.hooks.registry import HookRegistry
 from kinetic_sdk.llm.client import LLMClient, LLMResponse, ToolCall
 from kinetic_sdk.llm.usage import UsageAccumulator
-from kinetic_sdk.memory.consolidation import MemoryConsolidator, consolidate_episodic
-from kinetic_sdk.memory.provider import MemoryProvider, MemorySource, MemoryTier
+from kinetic_sdk.memory.consolidation import MemoryConsolidator
+from kinetic_sdk.memory.provider import MemoryProvider
 from kinetic_sdk.observability.logger import ObservabilityLogger
 from kinetic_sdk.replay.checkpoint import PendingConfirmationError
 from kinetic_sdk.replay.recorder import ReplayRecorder
@@ -1181,39 +1204,10 @@ class Agent:
         failure with no rounds left emits ``agent.structured_output_invalid``
         (the raw text is still returned as the final answer).
         """
-        ok, value, problems = check_final_answer(schema, text)
-        if ok:
-            self.structured_output = value
-            # build verification evidence when this final answer was required
-            # to match the verification schema.
-            if getattr(self, "_effective_verify", False) and isinstance(value, dict):
-                try:
-                    self.verification_evidence = VerificationEvidence.from_dict(value)
-                except Exception:
-                    self.verification_evidence = None
-            self._emit("agent.structured_output_parsed", {"schema": schema})
-            if getattr(self, "_effective_verify", False):
-                problems = self._verification_problems()
-                if problems:
-                    self._emit("agent.verification_unverified", {"problems": problems})
-                    if retries_left > 0:
-                        self.state.add_user_message(
-                            "Your final answer does not prove the task is complete. "
-                            f"Problems: {'; '.join(problems)}. "
-                            "Reply with ONLY a corrected JSON object."
-                        )
-                        self._emit("agent.verification_retry", {"problems": problems})
-                        return "retry"
-                    return "break"
-            return "break"
-        if retries_left > 0:
-            self.state.add_user_message(
-                CORRECTION_TEMPLATE.format(problems="; ".join(problems))
-            )
-            self._emit("agent.structured_output_retry", {"problems": problems})
-            return "retry"
-        self._emit("agent.structured_output_invalid", {"problems": problems})
-        return "break"
+        events, action = _check_structured_impl(self, schema, text, retries_left)
+        for event, payload in events:
+            self._emit(event, payload)
+        return action
 
     def _verification_problems(self) -> list[str]:
         return verification_problems(self.verification_evidence)
@@ -1251,25 +1245,13 @@ class Agent:
         task = self._first_user_message() or "Continue the current task"
         try:
             verdict = self.answer_verifier.verify(task, answer, self.plan)
+            exception = None
         except Exception as exc:  # noqa: BLE001 - verifier is optional
-            self._emit(
-                "agent.verification_failed",
-                {"reason": "exception", "error": redact_secrets(f"{type(exc).__name__}: {exc}")},
-            )
-            if not self.verifier_fail_closed:
-                return True, ""
-            return False, "Verifier raised an error; final answer was not verified."
-        if not hasattr(verdict, "accepted") or not isinstance(verdict.accepted, bool):
-            self._emit("agent.verification_failed", {"reason": "invalid_verdict"})
-            return False, "Verifier returned an invalid verdict."
-        feedback = getattr(verdict, "feedback", "")
-        if not isinstance(feedback, str):
-            feedback = ""
-        self._emit(
-            "agent.verification_passed" if verdict.accepted else "agent.verification_failed",
-            {"feedback": redact_secrets(feedback)},
-        )
-        return verdict.accepted, feedback
+            verdict, exception = None, exc
+        events, result = _interpret_verdict_impl(self, verdict, exception)
+        for event, payload in events:
+            self._emit(event, payload)
+        return result
 
     def _recall_memory(self, query: str) -> None:
         """Inject relevant memories as a user message before the real task.
@@ -1279,39 +1261,13 @@ class Agent:
         provider never blocks the run): the failure is logged and the event
         ``agent.memory_recall_failed`` is emitted.
         """
-        assert self.memory is not None
-        try:
-            recalled = self.memory.search(query, limit=self.memory_recall_limit)
-        except Exception as exc:  # noqa: BLE001 - fail-soft
-            logger.warning("Memory recall failed: %s", exc)
-            self._emit(
-                "agent.memory_recall_failed",
-                {"error": redact_secrets(f"{type(exc).__name__}: {exc}")},
-            )
-            return
-        if not recalled:
-            return
-        lines = "\n".join(f"- [{e.tier.value}] {e.text}" for e in recalled)
-        self.state.add_user_message(f"[Recalled memories]\n{lines}")
-        self._emit("agent.memory_recalled", {"query": query, "count": len(recalled)})
+        for event, payload in _recall_memory_impl(self, query):
+            self._emit(event, payload)
 
     def _store_memory(self, user_message: str, final_text: str) -> None:
         """Remember the completed Q/A pair; fail-soft like recall."""
-        assert self.memory is not None
-        try:
-            entry = self.memory.add(
-                f"User: {user_message}\nAssistant: {final_text}",
-                metadata={"run_id": self._run_id},
-                tier=MemoryTier.EPISODIC,
-                source=MemorySource.LLM_INFERENCE,
-            )
-            self._emit("agent.memory_stored", {"id": entry.id})
-        except Exception as exc:  # noqa: BLE001 - fail-soft
-            logger.warning("Memory store failed: %s", exc)
-            self._emit(
-                "agent.memory_store_failed",
-                {"error": redact_secrets(f"{type(exc).__name__}: {exc}")},
-            )
+        for event, payload in _store_memory_impl(self, user_message, final_text):
+            self._emit(event, payload)
 
     def _maybe_consolidate_memories(self) -> None:
         """Fold accumulated episodic entries into one persistent summary.
@@ -1319,35 +1275,13 @@ class Agent:
         Fail-soft like recall/store: a broken consolidator or provider never
         alters the run outcome.
         """
-        if self.memory is None or self.memory_consolidator is None:
-            return
-        try:
-            summary_id, consolidated = consolidate_episodic(
-                self.memory, self.memory_consolidator
-            )
-        except Exception as exc:  # noqa: BLE001 - fail-soft
-            logger.warning("Memory consolidation failed: %s", exc)
-            self._emit(
-                "agent.memory_consolidate_failed",
-                {"error": redact_secrets(f"{type(exc).__name__}: {exc}")},
-            )
-            return
-        if summary_id is not None:
-            self._emit(
-                "agent.memory_consolidated",
-                {"id": summary_id, "consolidated": consolidated},
-            )
+        for event, payload in _consolidate_memories_impl(self):
+            self._emit(event, payload)
 
     def _clear_working_memory(self) -> None:
         """Remove run-local memories after a run without affecting other tiers."""
-        assert self.memory is not None
-        if self._run_id is None:
-            return
-        try:
-            self.memory.clear({"run_id": self._run_id}, tiers={MemoryTier.WORKING})
-        except Exception as exc:  # noqa: BLE001 - cleanup must not alter outcome
-            logger.warning("Working memory cleanup failed: %s", exc)
-            self._emit("agent.memory_cleanup_failed", {"error": redact_secrets(f"{type(exc).__name__}: {exc}")})
+        for event, payload in _clear_working_memory_impl(self):
+            self._emit(event, payload)
 
     def _budget_stop_message(self) -> str | None:
         """Check the run budget before an LLM call.
@@ -1561,8 +1495,7 @@ class Agent:
         second save replaces that checkpoint under the same run id with the
         replay-valid state needed by ``resume_from_confirmation``.
         """
-        if self.checkpoint_manager is not None:
-            self.checkpoint_manager.save(self)
+        save_pending_confirmation_checkpoint(self)
 
     def _get_executor(self) -> ThreadPoolExecutor:
         """Lazily create the shared tool-execution thread pool."""
@@ -1869,59 +1802,15 @@ class Agent:
                 permission_decision=decision,
             ),
         )
-        if any(r.should_continue for r in results):
-            return "approved"
-        if any(not r.should_continue for r in results):
-            return "denied"
-        return "no_hook"
+        return confirmation_decision(results)
 
     def _checkpoint_runtime_state(self) -> dict[str, Any]:
         """Return JSON-compatible runtime fields absent from ConversationState."""
-        pending = self._pending_confirmation
-        return {
-            "mode": self.mode.value,
-            "sticky_max": self._sticky_max,
-            "max_iterations": self.max_iterations,
-            "max_iterations_override": self._max_iterations_override,
-            "enable_extended_reasoning": self.enable_extended_reasoning,
-            "pending_confirmation": None if pending is None else {
-                "call": {"id": pending[0].id, "name": pending[0].name, "arguments": pending[0].arguments},
-                "arguments": pending[1],
-                "decision": {"allowed": pending[2].allowed, "reason": pending[2].reason, "requires_confirmation": pending[2].requires_confirmation},
-            },
-            "pending_remaining_calls": [
-                {"id": call.id, "name": call.name, "arguments": call.arguments}
-                for call in self._pending_remaining_calls
-            ],
-        }
+        return checkpoint_runtime_state(self)
 
     def _restore_checkpoint_runtime_state(self, run_id: str, runtime: dict[str, Any]) -> None:
         """Restore a checkpoint without classifying again or allocating a new id."""
-        try:
-            self.mode = AgentMode(runtime["mode"])
-            self._sticky_max = bool(runtime["sticky_max"])
-            self.max_iterations = int(runtime["max_iterations"])
-            override = runtime.get("max_iterations_override")
-            self._max_iterations_override = override if isinstance(override, int) else None
-            self.enable_extended_reasoning = bool(runtime["enable_extended_reasoning"])
-        except (KeyError, TypeError, ValueError) as exc:
-            raise ValueError(f"Invalid checkpoint runtime state: {exc}") from exc
-        pending = runtime.get("pending_confirmation")
-        if isinstance(pending, dict):
-            call_data, args_data, decision_data = pending.get("call"), pending.get("arguments"), pending.get("decision")
-            if not isinstance(call_data, dict) or not isinstance(args_data, dict) or not isinstance(decision_data, dict):
-                raise ValueError("Invalid pending confirmation checkpoint data")
-            self._pending_confirmation = (
-                ToolCall(str(call_data["id"]), str(call_data["name"]), dict(call_data["arguments"])),
-                dict(args_data),
-                PermissionDecision(**decision_data),
-            )
-        remaining = runtime.get("pending_remaining_calls", [])
-        if not isinstance(remaining, list):
-            raise ValueError("Invalid pending remaining calls checkpoint data")
-        self._pending_remaining_calls = [ToolCall(str(item["id"]), str(item["name"]), dict(item["arguments"])) for item in remaining if isinstance(item, dict)]
-        self._run_id = run_id
-        self._resuming_checkpoint = True
+        restore_checkpoint_runtime_state(self, run_id, runtime)
 
     def _resolve_pending_confirmation(self, approved: bool) -> None:
         """Apply a human verdict to the saved call before the next LLM turn."""
@@ -1945,8 +1834,7 @@ class Agent:
         # Checkpoints retain the complete unfinalized suffix, including this
         # call.  It was just resolved from the human verdict, so dispatch only
         # the trailing calls and never emit a duplicate tool result.
-        if remaining and remaining[0].id == call.id:
-            remaining = remaining[1:]
+        remaining = trim_resolved_call(remaining, call.id)
         if remaining:
             self._execute_tool_calls(remaining)
         self._persist_state()
@@ -1955,19 +1843,10 @@ class Agent:
         self, call: ToolCall, reason: str, tool_input: dict[str, Any] | None = None
     ) -> ToolResult:
         """Audit-log + emit a denial and build the error result for the model."""
-        tool_input = tool_input if tool_input is not None else call.arguments
-        logger.warning("Permission denied for tool %s: %s", call.name, reason)
-        self.audit_logger.log_permission_denied(call.name, tool_input, reason, _utcnow())
-        self._emit(
-            "security.permission_denied",
-            {
-                "name": call.name,
-                "id": call.id,
-                "reason": reason,
-                "input_preview": redact_secrets(self._preview(tool_input)),
-            },
-        )
-        return ToolResult(error=f"Permission denied for tool {call.name!r}: {reason}")
+        event, result = deny_call(self, call, reason, tool_input)
+        if event:
+            self._emit(*event)
+        return result
 
     @staticmethod
     def _format_tool_output(result: ToolResult) -> str:

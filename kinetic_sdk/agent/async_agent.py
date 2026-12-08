@@ -52,6 +52,12 @@ from kinetic_sdk.agent.async_classifier import (
     AsyncTaskClassifier,
 )
 from kinetic_sdk.agent.budget import RunBudget
+from kinetic_sdk.agent.checkpoint import (
+    checkpoint_runtime_state,
+    restore_checkpoint_runtime_state,
+    save_pending_confirmation_checkpoint,
+    trim_resolved_call,
+)
 from kinetic_sdk.agent.classifier import TaskClassifier
 from kinetic_sdk.agent.execution import (
     circuit_is_open,
@@ -59,6 +65,19 @@ from kinetic_sdk.agent.execution import (
     record_circuit_result,
     resolve_max_transient_retries,
     resolve_tool_timeout,
+)
+from kinetic_sdk.agent.gating import confirmation_decision, deny_call
+from kinetic_sdk.agent.memory_wiring import (
+    clear_working_memory as _clear_working_memory_impl,
+)
+from kinetic_sdk.agent.memory_wiring import (
+    consolidate_memories as _consolidate_memories_impl,
+)
+from kinetic_sdk.agent.memory_wiring import (
+    recall_memory as _recall_memory_impl,
+)
+from kinetic_sdk.agent.memory_wiring import (
+    store_memory as _store_memory_impl,
 )
 from kinetic_sdk.agent.modes import AgentMode
 from kinetic_sdk.agent.orchestrator import (
@@ -77,16 +96,20 @@ from kinetic_sdk.agent.orchestrator import (
 from kinetic_sdk.agent.planning import AnswerVerifier, Plan, PlanStrategy
 from kinetic_sdk.agent.result import AgentResult
 from kinetic_sdk.agent.structured import (
-    CORRECTION_TEMPLATE,
     DEFAULT_STRUCTURED_RETRIES,
     OUTPUT_SCHEMA_TOOL,
     can_use_output_tool,
-    check_final_answer,
     output_schema_tool_schema,
     output_tool_instruction,
     schema_instruction,
 )
 from kinetic_sdk.agent.stuck_detector import StuckDetector
+from kinetic_sdk.agent.verification import (
+    check_structured as _check_structured_impl,
+)
+from kinetic_sdk.agent.verification import (
+    interpret_verdict as _interpret_verdict_impl,
+)
 from kinetic_sdk.context.injection import InjectionGuard
 from kinetic_sdk.context.manager import (
     ContextManager,
@@ -106,8 +129,8 @@ from kinetic_sdk.llm.client import (
     ToolCall,
 )
 from kinetic_sdk.llm.usage import UsageAccumulator
-from kinetic_sdk.memory.consolidation import MemoryConsolidator, consolidate_episodic
-from kinetic_sdk.memory.provider import MemoryProvider, MemorySource, MemoryTier
+from kinetic_sdk.memory.consolidation import MemoryConsolidator
+from kinetic_sdk.memory.provider import MemoryProvider
 from kinetic_sdk.observability.logger import ObservabilityLogger
 from kinetic_sdk.replay.checkpoint import PendingConfirmationError
 from kinetic_sdk.replay.recorder import ReplayRecorder
@@ -1067,39 +1090,10 @@ class AsyncAgent:
         ``agent.structured_output_retry``; the exhausted case emits
         ``agent.structured_output_invalid`` and keeps the raw text.
         """
-        ok, value, problems = check_final_answer(schema, text)
-        if ok:
-            self.structured_output = value
-            # build verification evidence when this final answer was required
-            # to match the verification schema (mirrors the sync agent).
-            if getattr(self, "_effective_verify", False) and isinstance(value, dict):
-                try:
-                    self.verification_evidence = VerificationEvidence.from_dict(value)
-                except Exception:
-                    self.verification_evidence = None
-            await self._emit("agent.structured_output_parsed", {"schema": schema})
-            if getattr(self, "_effective_verify", False):
-                problems = self._verification_problems()
-                if problems:
-                    await self._emit("agent.verification_unverified", {"problems": problems})
-                    if retries_left > 0:
-                        self.state.add_user_message(
-                            "Your final answer does not prove the task is complete. "
-                            f"Problems: {'; '.join(problems)}. "
-                            "Reply with ONLY a corrected JSON object."
-                        )
-                        await self._emit("agent.verification_retry", {"problems": problems})
-                        return "retry"
-                    return "break"
-            return "break"
-        if retries_left > 0:
-            self.state.add_user_message(
-                CORRECTION_TEMPLATE.format(problems="; ".join(problems))
-            )
-            await self._emit("agent.structured_output_retry", {"problems": problems})
-            return "retry"
-        await self._emit("agent.structured_output_invalid", {"problems": problems})
-        return "break"
+        events, action = _check_structured_impl(self, schema, text, retries_left)
+        for event, payload in events:
+            await self._emit(event, payload)
+        return action
 
     def _verification_problems(self) -> list[str]:
         return verification_problems(self.verification_evidence)
@@ -1126,25 +1120,13 @@ class AsyncAgent:
         task = self._first_user_message() or "Continue the current task"
         try:
             verdict = await asyncio.to_thread(self.answer_verifier.verify, task, answer, self.plan)
+            exception = None
         except Exception as exc:  # noqa: BLE001
-            await self._emit(
-                "agent.verification_failed",
-                {"reason": "exception", "error": redact_secrets(f"{type(exc).__name__}: {exc}")},
-            )
-            if not self.verifier_fail_closed:
-                return True, ""
-            return False, "Verifier raised an error; final answer was not verified."
-        if not hasattr(verdict, "accepted") or not isinstance(verdict.accepted, bool):
-            await self._emit("agent.verification_failed", {"reason": "invalid_verdict"})
-            return False, "Verifier returned an invalid verdict."
-        feedback = getattr(verdict, "feedback", "")
-        if not isinstance(feedback, str):
-            feedback = ""
-        await self._emit(
-            "agent.verification_passed" if verdict.accepted else "agent.verification_failed",
-            {"feedback": redact_secrets(feedback)},
-        )
-        return verdict.accepted, feedback
+            verdict, exception = None, exc
+        events, result = _interpret_verdict_impl(self, verdict, exception)
+        for event, payload in events:
+            await self._emit(event, payload)
+        return result
 
     def _system_prompt_append(self, results: list[HookResult]) -> str | None:
         """Collect hook and plan additions for this LLM request."""
@@ -1152,52 +1134,18 @@ class AsyncAgent:
 
     async def _recall_memory(self, query: str) -> None:
         """Inject relevant memories before the task (fail-soft, like sync)."""
-        assert self.memory is not None
-        try:
-            recalled = self.memory.search(query, limit=self.memory_recall_limit)
-        except Exception as exc:  # noqa: BLE001 - fail-soft
-            logger.warning("Memory recall failed: %s", exc)
-            await self._emit(
-                "agent.memory_recall_failed",
-                {"error": redact_secrets(f"{type(exc).__name__}: {exc}")},
-            )
-            return
-        if not recalled:
-            return
-        lines = "\n".join(f"- [{e.tier.value}] {e.text}" for e in recalled)
-        self.state.add_user_message(f"[Recalled memories]\n{lines}")
-        await self._emit(
-            "agent.memory_recalled", {"query": query, "count": len(recalled)}
-        )
+        for event, payload in _recall_memory_impl(self, query):
+            await self._emit(event, payload)
 
     async def _store_memory(self, user_message: str, final_text: str) -> None:
         """Remember the completed Q/A pair (fail-soft, like sync)."""
-        assert self.memory is not None
-        try:
-            entry = self.memory.add(
-                f"User: {user_message}\nAssistant: {final_text}",
-                metadata={"run_id": self._run_id},
-                tier=MemoryTier.EPISODIC,
-                source=MemorySource.LLM_INFERENCE,
-            )
-            await self._emit("agent.memory_stored", {"id": entry.id})
-        except Exception as exc:  # noqa: BLE001 - fail-soft
-            logger.warning("Memory store failed: %s", exc)
-            await self._emit(
-                "agent.memory_store_failed",
-                {"error": redact_secrets(f"{type(exc).__name__}: {exc}")},
-            )
+        for event, payload in _store_memory_impl(self, user_message, final_text):
+            await self._emit(event, payload)
 
     async def _clear_working_memory(self) -> None:
         """Remove run-local memories after a run without changing its result."""
-        assert self.memory is not None
-        if self._run_id is None:
-            return
-        try:
-            self.memory.clear({"run_id": self._run_id}, tiers={MemoryTier.WORKING})
-        except Exception as exc:  # noqa: BLE001 - cleanup is fail-soft
-            logger.warning("Working memory cleanup failed: %s", exc)
-            await self._emit("agent.memory_cleanup_failed", {"error": redact_secrets(f"{type(exc).__name__}: {exc}")})
+        for event, payload in _clear_working_memory_impl(self):
+            await self._emit(event, payload)
 
     async def _maybe_consolidate_memories(self) -> None:
         """Fold accumulated episodic entries into one persistent summary.
@@ -1208,26 +1156,8 @@ class AsyncAgent:
         """
         if self.memory is None or self.memory_consolidator is None:
             return
-        memory = self.memory
-        consolidator = self.memory_consolidator
-
-        def _consolidate() -> tuple[str | None, int]:
-            return consolidate_episodic(memory, consolidator)
-
-        try:
-            summary_id, consolidated = await asyncio.to_thread(_consolidate)
-        except Exception as exc:  # noqa: BLE001 - fail-soft
-            logger.warning("Memory consolidation failed: %s", exc)
-            await self._emit(
-                "agent.memory_consolidate_failed",
-                {"error": redact_secrets(f"{type(exc).__name__}: {exc}")},
-            )
-            return
-        if summary_id is not None:
-            await self._emit(
-                "agent.memory_consolidated",
-                {"id": summary_id, "consolidated": consolidated},
-            )
+        for event, payload in await asyncio.to_thread(_consolidate_memories_impl, self):
+            await self._emit(event, payload)
 
     async def _record_usage(self, response: LLMResponse) -> None:
         """Fold one LLM turn's usage into the agent total + emit a delta."""
@@ -1424,8 +1354,7 @@ class AsyncAgent:
 
     async def _save_pending_confirmation_checkpoint(self) -> None:
         """Refresh a checkpoint after parallel batch bookkeeping is complete."""
-        if self.checkpoint_manager is not None:
-            await asyncio.to_thread(self.checkpoint_manager.save, self)  # type: ignore[arg-type]
+        await asyncio.to_thread(save_pending_confirmation_checkpoint, self)
 
     async def _execute_one(self, call: ToolCall) -> ToolResult:
         """Dispatch a single tool call, gated by hooks + permission policy.
@@ -1657,78 +1586,24 @@ class AsyncAgent:
                 permission_decision=decision,
             ),
         )
-        if any(r.should_continue for r in results):
-            return "approved"
-        if any(not r.should_continue for r in results):
-            return "denied"
-        return "no_hook"
+        return confirmation_decision(results)
 
     async def _deny_call(
         self, call: ToolCall, reason: str, tool_input: dict[str, Any] | None = None
     ) -> ToolResult:
         """Audit-log + emit a denial and build the error result for the model."""
-        tool_input = tool_input if tool_input is not None else call.arguments
-        logger.warning("Permission denied for tool %s: %s", call.name, reason)
-        self.audit_logger.log_permission_denied(call.name, tool_input, reason, _utcnow())
-        await self._emit(
-            "security.permission_denied",
-            {
-                "name": call.name,
-                "id": call.id,
-                "reason": reason,
-                "input_preview": redact_secrets(self._preview(tool_input)),
-            },
-        )
-        return ToolResult(error=f"Permission denied for tool {call.name!r}: {reason}")
+        event, result = deny_call(self, call, reason, tool_input)
+        if event:
+            await self._emit(*event)
+        return result
 
     def _checkpoint_runtime_state(self) -> dict[str, Any]:
         """Return JSON-compatible runtime fields absent from conversation state."""
-        pending = self._pending_confirmation
-        return {
-            "mode": self.mode.value, "sticky_max": self._sticky_max,
-            "max_iterations": self.max_iterations,
-            "max_iterations_override": self._max_iterations_override,
-            "enable_extended_reasoning": self.enable_extended_reasoning,
-            "pending_confirmation": None if pending is None else {
-                "call": {"id": pending[0].id, "name": pending[0].name, "arguments": pending[0].arguments},
-                "arguments": pending[1],
-                "decision": {"allowed": pending[2].allowed, "reason": pending[2].reason, "requires_confirmation": pending[2].requires_confirmation},
-            },
-            "pending_remaining_calls": [
-                {"id": call.id, "name": call.name, "arguments": call.arguments}
-                for call in self._pending_remaining_calls
-            ],
-        }
+        return checkpoint_runtime_state(self)
 
     def _restore_checkpoint_runtime_state(self, run_id: str, runtime: dict[str, Any]) -> None:
         """Restore checkpoint routing and pending-call state without reclassification."""
-        try:
-            self.mode = AgentMode(runtime["mode"])
-            self._sticky_max = bool(runtime["sticky_max"])
-            self.max_iterations = int(runtime["max_iterations"])
-            override = runtime.get("max_iterations_override")
-            self._max_iterations_override = override if isinstance(override, int) else None
-            self.enable_extended_reasoning = bool(runtime["enable_extended_reasoning"])
-        except (KeyError, TypeError, ValueError) as exc:
-            raise ValueError(f"Invalid checkpoint runtime state: {exc}") from exc
-        pending = runtime.get("pending_confirmation")
-        if isinstance(pending, dict):
-            call_data, args_data, decision_data = pending.get("call"), pending.get("arguments"), pending.get("decision")
-            if not isinstance(call_data, dict) or not isinstance(args_data, dict) or not isinstance(decision_data, dict):
-                raise ValueError("Invalid pending confirmation checkpoint data")
-            self._pending_confirmation = (
-                ToolCall(str(call_data["id"]), str(call_data["name"]), dict(call_data["arguments"])),
-                dict(args_data), PermissionDecision(**decision_data),
-            )
-        remaining = runtime.get("pending_remaining_calls", [])
-        if not isinstance(remaining, list):
-            raise ValueError("Invalid pending remaining calls checkpoint data")
-        self._pending_remaining_calls = [
-            ToolCall(str(item["id"]), str(item["name"]), dict(item["arguments"]))
-            for item in remaining if isinstance(item, dict)
-        ]
-        self._run_id = run_id
-        self._resuming_checkpoint = True
+        restore_checkpoint_runtime_state(self, run_id, runtime)
 
     async def _resolve_pending_confirmation(self, approved: bool) -> None:
         """Apply a human decision, finish its batch, then persist the state."""
@@ -1751,8 +1626,7 @@ class AsyncAgent:
         # Parallel checkpoints retain the complete unfinalized suffix,
         # including the call just resolved from the human verdict.  Sequential
         # checkpoints retain only its trailing calls, so support both forms.
-        if remaining and remaining[0].id == call.id:
-            remaining = remaining[1:]
+        remaining = trim_resolved_call(remaining, call.id)
         if remaining:
             await self._execute_tool_calls(remaining)
         await self._persist_state()
