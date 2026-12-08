@@ -5,11 +5,9 @@ from __future__ import annotations
 import base64
 import enum
 import fnmatch
-import ipaddress
 import json
 import os
 import re
-import socket
 import time
 import uuid
 import weakref
@@ -19,12 +17,14 @@ from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
 from urllib.request import url2pathname
 
+from kinetic_sdk.browser import helpers as _helpers
+from kinetic_sdk.browser import safety as _safety
+from kinetic_sdk.browser import vision as _vision
 from kinetic_sdk.browser.egress import ControlledEgressProxy, EgressProxyEvent
 from kinetic_sdk.conversation.state import ConversationState
 from kinetic_sdk.llm.client import LLMClient, Message
 from kinetic_sdk.secret.value import SecretValue
 from kinetic_sdk.tool.base import Tool, ToolResult
-from kinetic_sdk.tool.validation import validate_value
 from kinetic_sdk.workspace.base import WorkspaceBase, WorkspaceError
 
 
@@ -176,16 +176,6 @@ _VISION_SYSTEM = (
 )
 
 #: JSON Schema the vision model's ``vision_action`` grounding must satisfy.
-_VISION_ACTION_SCHEMA = {
-    "type": "object",
-    "properties": {
-        "label": {"type": "integer", "minimum": 1},
-        "action": {"type": "string"},
-    },
-    "required": ["label", "action"],
-    "additionalProperties": False,
-}
-
 #: System prompt for ``visual_verify``: a strict yes/no binary check.
 _VISION_VERIFY_SYSTEM = (
     "You verify UI state from a screenshot. Answer with exactly one word, "
@@ -736,19 +726,11 @@ class BrowserTool(Tool):
 
     @staticmethod
     def _safe_headers(entity: Any) -> dict[str, str]:
-        try:
-            headers = entity.headers()
-        except Exception:
-            return {}
-        return headers if isinstance(headers, dict) else {}
+        return _safety.safe_headers(entity)
 
     @staticmethod
     def _safe_post_data(request: Any) -> str | None:
-        try:
-            data = request.post_data
-        except Exception:
-            return None
-        return data if isinstance(data, str) and data else None
+        return _safety.safe_post_data(request)
 
     def _har_dict(self) -> dict[str, Any]:
         """Build a HAR 1.2 document from the accumulated network log.
@@ -807,32 +789,16 @@ class BrowserTool(Tool):
 
     @staticmethod
     def _content_size(headers: dict[str, str]) -> int:
-        for key in ("content-length", "Content-Length"):
-            value = headers.get(key)
-            if value:
-                try:
-                    return int(value)
-                except (TypeError, ValueError):
-                    return -1
-        return -1
+        return _safety.content_size(headers)
 
     @staticmethod
     def _download_size(download: Any) -> int | None:
-        try:
-            path = download.path()
-            return os.path.getsize(path) if path else None
-        except Exception:
-            return None
+        return _safety.download_size(download)
 
     @staticmethod
     def _cleanup_download_object(download: Any) -> None:
         """Best-effort unlink of a download's managed temp file (host-safe)."""
-        try:
-            path = download.path()
-            if path and os.path.exists(path):
-                os.remove(path)
-        except Exception:
-            pass
+        _safety.cleanup_download_object(download)
 
     def _record_download(self, download: Any) -> None:
         try:
@@ -901,18 +867,7 @@ class BrowserTool(Tool):
 
     @staticmethod
     def _error_category(error: str) -> str:
-        lowered = error.lower()
-        if "timeout" in lowered:
-            return "timeout"
-        if "navigation blocked" in lowered or "not reachable" in lowered:
-            return "policy"
-        if "does not exist" in lowered or "no such" in lowered:
-            return "not_found"
-        if "must be" in lowered and "failed" in lowered:
-            return "validation"
-        if "vision model" in lowered or "invalid json" in lowered or "ground" in lowered:
-            return "vision"
-        return "unknown"
+        return _helpers.error_category(error)
 
     def _recover(self) -> bool:
         self._teardown_browser()
@@ -1070,16 +1025,7 @@ class BrowserTool(Tool):
     @staticmethod
     def _stringify(value: Any) -> str:
         """Render an ``evaluate`` result as a bounded string for the model."""
-        if isinstance(value, str):
-            text = value
-        else:
-            try:
-                text = json.dumps(value, ensure_ascii=False, default=str)
-            except (TypeError, ValueError):
-                text = str(value)
-        if len(text) > _MAX_EVALUATE_CHARS:
-            text = text[:_MAX_EVALUATE_CHARS] + "...(truncated)"
-        return text
+        return _helpers.stringify(value)
 
     def _network_block(self, params: dict[str, Any]) -> ToolResult:
         patterns = params.get("patterns", [])
@@ -1308,37 +1254,14 @@ class BrowserTool(Tool):
 
     @staticmethod
     def _json_prompt(task: str, schema: dict[str, Any] | None) -> str:
-        if schema is None:
-            return task + (
-                "\n\nReturn ONLY a valid JSON value, with no prose and no "
-                "markdown code fences."
-            )
-        return (
-            task
-            + "\n\nReturn ONLY valid JSON matching exactly this JSON Schema:\n"
-            + json.dumps(schema, ensure_ascii=False)
-            + "\n\nNo prose, no markdown code fences."
-        )
+        return _vision.json_prompt(task, schema)
 
     @staticmethod
     def _parse_json_content(
         content: str, schema: dict[str, Any] | None
     ) -> tuple[Any, str | None]:
         """Parse a JSON model answer (stripping markdown fences) and validate."""
-        text = content.strip()
-        if text.startswith("```"):
-            text = text.strip("`")
-            if text[:4].lower() == "json":
-                text = text[4:].strip()
-        try:
-            value = json.loads(text)
-        except json.JSONDecodeError as exc:
-            return None, str(exc)
-        if schema is not None:
-            errors = validate_value(schema, value)
-            if errors:
-                return None, "; ".join(errors[:4])
-        return value, None
+        return _vision.parse_json_content(content, schema)
 
     def _describe_page(self, page: Any, params: dict[str, Any]) -> ToolResult:
         """Ask the configured vision model to read a screenshot and answer *task*."""
@@ -1380,49 +1303,15 @@ class BrowserTool(Tool):
 
     @staticmethod
     def _is_private_host(host: str) -> bool:
-        """True for localhost, private/loopback/link-local/reserved/multicast/
-        unspecified IPs and ``*.local``/cloud-metadata hosts."""
-        lowered = host.lower().rstrip(".")
-        if lowered == "localhost" or lowered.startswith("metadata.google."):
-            return True
-        if lowered.endswith(".local"):
-            return True
-        try:
-            addr = ipaddress.ip_address(lowered)
-        except ValueError:
-            return False  # a real hostname; resolved by the network, not us
-        return (
-            addr.is_private or addr.is_loopback or addr.is_link_local
-            or addr.is_reserved or addr.is_multicast or addr.is_unspecified
-        )
+        return _safety.is_private_host(host)
 
     @staticmethod
     def _is_literal_ip(host: str) -> bool:
-        try:
-            ipaddress.ip_address(host)
-            return True
-        except ValueError:
-            return False
+        return _safety.is_literal_ip(host)
 
     @staticmethod
     def _resolves_private(host: str) -> bool | None:
-        """Best-effort DNS check for DNS-rebinding: True if *any* resolved IP
-        is private/link-local, False if all are public, None if it cannot
-        resolve (the caller decides whether to fail closed)."""
-        try:
-            infos = socket.getaddrinfo(host, None)
-        except OSError:
-            return None
-        saw_public = False
-        for _, _, _, _, sockaddr in infos:
-            try:
-                addr = ipaddress.ip_address(sockaddr[0])
-            except ValueError:
-                continue
-            if addr.is_private or addr.is_loopback or addr.is_link_local or addr.is_reserved:
-                return True
-            saw_public = True
-        return False if saw_public else None
+        return _safety.resolves_private(host)
 
     @staticmethod
     def _default_network_policy(security_mode: str) -> "NetworkPolicy":
@@ -1598,10 +1487,7 @@ class BrowserTool(Tool):
 
     @staticmethod
     def _safe_call(callable_: Any, default: Any = "") -> Any:
-        try:
-            return callable_()
-        except Exception:
-            return default
+        return _helpers.safe_call(callable_, default)
 
     def _viewport(self, page: Any) -> dict[str, int]:
         vp = self._safe_call(page.viewport_size, None)
@@ -1640,12 +1526,7 @@ class BrowserTool(Tool):
         return ToolResult(output=obs, metadata=metadata)
 
     def _classify_verify(self, text: str) -> str:
-        token = (text or "").strip().upper()
-        if token.startswith("YES"):
-            return "SUCCESS"
-        if token.startswith("NO"):
-            return "FAILURE"
-        return "UNCERTAIN"
+        return _helpers.classify_verify(text)
 
     def _verify_action(self, page: Any, params: dict[str, Any]) -> ToolResult:
         """Verify a post-action state, classifying SUCCESS/FAILURE/UNCERTAIN/TIMEOUT.
@@ -1772,7 +1653,7 @@ class BrowserTool(Tool):
         return ToolResult(error=f"vision_action could not ground a target: {last_err or 'invalid model reply'}")
 
     def _parse_grounding(self, content: str) -> tuple[dict[str, Any], str | None]:
-        value, err = self._parse_json_content(content, _VISION_ACTION_SCHEMA)
+        value, err = _vision.parse_json_content(content, _vision.VISION_ACTION_SCHEMA)
         if err is not None:
             return {}, err
         return value, None
@@ -1896,10 +1777,7 @@ class BrowserTool(Tool):
 
     @staticmethod
     def _required_string(params: dict[str, Any], name: str) -> str:
-        value = params.get(name)
-        if not isinstance(value, str) or not value:
-            raise ValueError(f"{name} must be a non-empty string")
-        return value
+        return _helpers.required_string(params, name)
 
     def _interact_with_retry(
         self, page: Any, callback: Any, params: dict[str, Any]
@@ -1928,30 +1806,16 @@ class BrowserTool(Tool):
 
     @staticmethod
     def _retries(params: dict[str, Any]) -> int:
-        value = params.get("retries", _DEFAULT_RETRIES)
-        if not isinstance(value, int) or isinstance(value, bool) or value < 0 or value > 10:
-            raise ValueError("retries must be an integer between 0 and 10")
-        return value
+        return _helpers.retries(params)
 
     @staticmethod
     def _is_retryable(exc: BaseException) -> bool:
-        """True when an interactive failure is a transient selector/timeout."""
-        message = str(exc).lower()
-        return (
-            "timeout" in message
-            or "waiting for" in message
-            or "element is not" in message
-        )
+        return _helpers.is_retryable(exc)
 
     @staticmethod
     def _retry_suffix(retries: int) -> str:
-        return "" if retries == 0 else f" (after {retries} retries)"
+        return _helpers.retry_suffix(retries)
 
     @staticmethod
     def _timeout(params: dict[str, Any]) -> float | None:
-        value = params.get("timeout")
-        if value is None:
-            return None
-        if not isinstance(value, (int, float)) or value < 0:
-            raise ValueError("timeout must be a non-negative number")
-        return float(value)
+        return _helpers.timeout(params)
