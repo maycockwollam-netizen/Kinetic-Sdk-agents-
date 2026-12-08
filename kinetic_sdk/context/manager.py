@@ -28,10 +28,18 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from typing import Any, Callable, Protocol
 
+from kinetic_sdk.context.tokens import default_token_counter
 from kinetic_sdk.conversation.state import ConversationState
 from kinetic_sdk.event.bus import Event, EventBus
 from kinetic_sdk.llm.client import LLMClient, Message
 from kinetic_sdk.security.redact import redact_secrets, redact_value
+
+#: Lazy-shared default token counter (bundled Rust BPE, conservative
+#: fallback when the extension is absent). Built once so repeated estimation
+#: is cheap; used by ``ContextManager._count_tokens`` and the default
+#: ``SimpleTruncateContextManager`` path when the caller injects neither a
+#: custom ``token_counter`` nor a legacy ``chars_per_token``.
+_DEFAULT_COUNTER = default_token_counter()
 
 logger = logging.getLogger(__name__)
 
@@ -434,8 +442,12 @@ class ContextManager(ABC):
     # --- shared helpers ------------------------------------------------
 
     def _count_tokens(self, text: str) -> int:
-        """Count tokens of one text chunk; overridable per implementation."""
-        return estimate_tokens(text)
+        """Count tokens of one text chunk; overridable per implementation.
+
+        Defaults to the shared real tokenizer (bundled Rust BPE with a safe
+        fallback) rather than the bare character heuristic.
+        """
+        return _DEFAULT_COUNTER(text)
 
     def estimate_state_tokens(self, state: ConversationState) -> int:
         """Estimated total tokens of system prompt + all messages."""
@@ -561,7 +573,14 @@ class SimpleTruncateContextManager(ContextManager):
         self.keep_last_tool_results = keep_last_tool_results
         self.safety_threshold = safety_threshold
         self.chars_per_token = chars_per_token
-        self.token_counter = token_counter
+        # Default path: the shared real tokenizer. An explicit custom
+        # ``token_counter`` always wins; a legacy ``chars_per_token`` (other
+        # than its default) keeps the historical character heuristic.
+        self.token_counter = (
+            token_counter
+            if token_counter is not None
+            else (_DEFAULT_COUNTER if chars_per_token == 4 else None)
+        )
         self.output_token_reserve = output_token_reserve
         self.system_token_reserve = system_token_reserve
         #: When set, every kept ``tool_result`` whose text exceeds this many

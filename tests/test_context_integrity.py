@@ -104,23 +104,32 @@ def _state_with_estimated_tokens(estimated: int) -> ConversationState:
 
 
 def test_reserves_trigger_compaction_earlier():
+    from kinetic_sdk.context import estimate_tokens
+
     limit = 10_000
     # ~7000 estimated tokens: below the 80%% window (8000) with no reserve,
     # above it once 2500 tokens are reserved (effective window 7500 -> 6000).
     state = _state_with_estimated_tokens(7000)
-    no_reserve = SimpleTruncateContextManager(safety_threshold=0.8)
+    no_reserve = SimpleTruncateContextManager(safety_threshold=0.8, token_counter=estimate_tokens)
     reserve = SimpleTruncateContextManager(
-        safety_threshold=0.8, output_token_reserve=2000, system_token_reserve=500
+        safety_threshold=0.8,
+        output_token_reserve=2000,
+        system_token_reserve=500,
+        token_counter=estimate_tokens,
     )
     assert not no_reserve.should_compact(state, limit)  # below threshold without reserves
     assert reserve.should_compact(state, limit)  # reserves shrink the window -> triggers
 
 
 def test_zero_reserves_preserve_historical_behaviour():
+    from kinetic_sdk.context import estimate_tokens
+
     limit = 10_000
     state = _state_with_estimated_tokens(7000)
-    plain = SimpleTruncateContextManager()
-    explicit = SimpleTruncateContextManager(output_token_reserve=0, system_token_reserve=0)
+    plain = SimpleTruncateContextManager(token_counter=estimate_tokens)
+    explicit = SimpleTruncateContextManager(
+        output_token_reserve=0, system_token_reserve=0, token_counter=estimate_tokens
+    )
     assert plain.should_compact(state, limit) == explicit.should_compact(state, limit)
 
 
@@ -168,6 +177,40 @@ def test_agent_valid_history_no_integrity_event():
     )
     agent.run("hello")
     assert agent.observability_logger.get_events("context.integrity_failed") == []
+
+
+# --- P0 Token counter wiring ---------------------------------------------
+
+
+def test_default_counter_is_wired_to_real_tokenizer():
+    from kinetic_sdk.context import SimpleTruncateContextManager, estimate_tokens
+
+    winit = "Xin chào, đây là một câu tiếng Việt đầy đủ dấu."
+    state = ConversationState(system_prompt="sys")
+    state.messages.append(_user(winit))
+    default = SimpleTruncateContextManager()  # <-- wired default (Rust BPE), not char/4
+    heuristic = SimpleTruncateContextManager(token_counter=estimate_tokens)
+    # Real BPE splits Vietnamese into more tokens than len//4 suggests.
+    assert default.estimate_state_tokens(state) > heuristic.estimate_state_tokens(state)
+
+
+def test_custom_token_counter_injected_is_respected():
+    from kinetic_sdk.context import SimpleTruncateContextManager
+
+    calls = []
+    manager = SimpleTruncateContextManager(token_counter=lambda t: (calls.append(len(t)), len(t))[1])
+    state = _state_with_estimated_tokens(10)
+    manager.estimate_state_tokens(state)
+    assert calls, "custom token_counter must be used by estimation"
+
+
+def test_default_counter_not_created_when_custom_injected():
+    # When a caller injects a counter, the module default must NOT shadow it.
+    from kinetic_sdk.context import SimpleTruncateContextManager, estimate_tokens
+    from kinetic_sdk.context import manager as _cm
+
+    manager = SimpleTruncateContextManager(token_counter=estimate_tokens)
+    assert manager.token_counter is not None and manager.token_counter is not _cm._DEFAULT_COUNTER
 
 
 # --- P0 Assembly ----------------------------------------------------------
@@ -231,13 +274,107 @@ def test_structured_summary_carries_done_remaining():
     assert "Đã hoàn thành" in s.to_prompt() and "Chưa hoàn thành" in s.to_prompt()
 
 
+# --- P1 Message classification (structural) --------------------------------
+
+
+def _img_block() -> dict:
+    return {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "x"}}
+
+
+def test_content_kind_recognises_structured_blocks():
+    from kinetic_sdk.context import content_kind
+
+    assert content_kind(_user("plain")) == "text"
+    assert content_kind({"role": "user", "content": "   "}) == "empty"
+    assert content_kind({"role": "assistant", "content": [{"type": "tool_use", "id": "1", "name": "t", "input": {}}]}) == "tool_use"
+    assert content_kind(_tool_result_msg("1")) == "tool_result"
+    assert content_kind({"role": "user", "content": [_img_block()]}) == "image"
+    assert content_kind({"role": "user", "content": [_img_block(), {"type": "text", "text": "x"}]}) == "multimodal"
+    assert content_kind({"role": "user", "content": [{"type": "tool_use", "id": "1", "name": "t", "input": {}}, {"type": "tool_result", "tool_use_id": "1", "content": ""}]}) == "mixed"
+
+
+def test_classify_message_tool_and_image_are_original():
+    from kinetic_sdk.context import classify_message
+
+    assert classify_message({"role": "assistant", "content": [{"type": "tool_use", "id": "1", "name": "t", "input": {}}]}) == "original"
+    assert classify_message(_tool_result_msg("1")) == "original"
+    assert classify_message({"role": "user", "content": [_img_block(), {"type": "text", "text": "x"}]}) == "original"
+
+
+def test_classify_message_uses_structured_compaction_metadata():
+    from kinetic_sdk.context import classify_message
+
+    # Structural metadata wins over content (which may be arbitrary text).
+    assert classify_message({"role": "user", "content": "anything here", "_compaction": True}) == "summary"
+    assert classify_message({"role": "user", "content": "x", "metadata": {"_compaction": True}}) == "summary"
+    # No marker, no metadata -> NOT summary.
+    assert classify_message({"role": "user", "content": "x", "metadata": {"_compaction": False}}) != "summary"
+
+
+def test_classify_message_empty_stub_is_other():
+    from kinetic_sdk.context import classify_message
+
+    assert classify_message({"role": "assistant", "content": []}) == "other"
+    assert classify_message({"role": "user", "content": None}) == "other"
+
+
+# --- P1 Context priority invariants ---------------------------------------
+
+
+def test_budgeting_does_not_drop_system_or_user_constraints():
+    from kinetic_sdk.context import SimpleTruncateContextManager
+
+    state = ConversationState(system_prompt="system: be careful")
+    state.messages.append(_user("task constraint: never delete files"))
+    for i in range(12):
+        state.messages.append(_user(f"filler {i}"))
+    manager = SimpleTruncateContextManager(keep_last_tool_results=5)
+    compacted = manager.compact(state)
+    # System prompt untouched.
+    assert compacted.system_prompt == "system: be careful"
+    # User guidance (task constraints) preserved via keep_user_messages.
+    assert any("never delete files" in (m.get("content") or "") for m in compacted.messages)
+
+
+def test_assembly_system_and_task_append_preserved():
+    from kinetic_sdk.context import assemble_request
+
+    state = ConversationState(system_prompt="sys")
+    state.messages.append(_user("task"))
+    system, messages, _ = assemble_request(state, task_append="constraint")
+    assert system == "sys\n\nconstraint"
+    assert [m["content"] for m in messages] == [m["content"] for m in state.for_llm()[1]]
+
+
+def test_compaction_keeps_recent_tool_group_when_rejecting_middle():
+    from kinetic_sdk.context import SimpleTruncateContextManager
+
+    state = ConversationState(system_prompt="sys")
+    state.messages.append(_user("start"))
+    for i in range(20):
+        state.messages.append(_user(f"filler {i}"))
+    state.messages.append(
+        {"role": "assistant", "content": [{"type": "tool_use", "id": "a", "name": "t", "input": {}}]}
+    )
+    state.messages.append(_tool_result_msg("a"))
+    mgr = SimpleTruncateContextManager()
+    compacted = mgr.compact(state)
+    # The recent tool call/result pair survives (tail protection + group integrity).
+    from kinetic_sdk.context.validation import _tool_use_ids
+
+    assert {"a"} <= {i for m in compacted.messages for i in _tool_use_ids(m)}
+    assert validate_messages(compacted.messages) == []
+
+
 # --- GĐ5 regression scenarios ----------------------------------------------
 
 
 def test_budget_exhausted_triggers_compaction():
+    from kinetic_sdk.context import estimate_tokens
+
     limit = 10_000
     state = _state_with_estimated_tokens(9_000)  # > 80% of the window
-    manager = SimpleTruncateContextManager()
+    manager = SimpleTruncateContextManager(token_counter=estimate_tokens)
     assert manager.should_compact(state, limit) is True
 
 

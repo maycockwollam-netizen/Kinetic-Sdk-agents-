@@ -16,6 +16,28 @@ circular dep, giữ API public.
 | **Retrieval Integration** | `memory/` (search), `Agent._recall_memory` | Fail-soft, limit, phân biệt memory vs history qua `[Recalled memories]` |
 | **Observability** | Events `context.compacted` / `context.summarization_failed` / `context.integrity_failed` (+ `total_failures`, `tool_results_truncated`, `duration_ms`) | KHÔNG log secret/credential/content |
 
+## Context priority (hành vi thực tế)
+
+**Ở tầng Assembly** (`assemble_request`): priority được đảm bảo bằng **thứ tự
+deterministic** (không reorder, không duplicate): system prompt → task append
+(`plan`/hooks) → retrieved memory (chèn tại vị trí recall, gắn nhãn
+`[Recalled memories]`) → conversation history (nguyên thứ tự, gồm summary
+placeholder tại chỗ cũ). Phân biệt **gốc vs tóm tắt** qua `classify_message`.
+
+**Ở tầng Budgeting** (`SimpleTruncateContextManager.compact`): khi ngân sách
+cạn, cơ chế là **elision theo thứ tự, giữ head + tail** (không phải ranking
+theo nội dung):
+
+- **System Instructions** nằm ngoài messages → không bao giờ bị bỏ.
+- **Task constraints** trong các user-message được giữ (`keep_user_messages`, mặc định True).
+- **Tool call/result** luôn giữ nguyên nhóm (`_expand_to_group_boundary`).
+- **Không bỏ message tùy tiện**: chỉ elide ở khoảng giữa; nếu không đủ điều kiện → no-op.
+
+> Giới hạn trung thực: kiến trúc hiện **bảo toàn thứ tự + giữ head/tail**,
+> **chưa có ranking theo mức độ liên quan** khi cần cắt sâu hơn (với các
+> message trung gian). "Nội dung bị lược bỏ" được báo qua event
+> `context.compacted` (`messages_removed`), placeholder ghi số tin nhắn elide.
+
 ## Nguyên tắc giữ
 - **Một module = một trách nhiệm rõ.** Không lặp logic đếm token (tất cả qua `_count_tokens`/counter); không nhiều compaction cạnh tranh (chỉ SimpleTruncate + Summarizing-on-top, không thêm).
 - **Interface đọc dễ, test dễ.** Heavy logic pure (validation, truncate, budget).
