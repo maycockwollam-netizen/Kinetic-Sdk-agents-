@@ -186,5 +186,5 @@ Lệnh chạy lại: `python benchmarks/micro_orchestration.py`.
 ## 15. Commit SHA và PR link
 
 - Baseline commit: `a8f4cb7` (main).
-- Thay đổi của đợt này nằm trong working tree (chưa commit/push).
-  Chưa mở PR vì chưa có yêu cầu rõ ràng; sẵn sàng tạo PR nhỏ (M1) theo yêu cầu.
+- Commit thay đổi: `5d595e5` (branch `feat/shared-agent-orchestrator`).
+- **PR: https://github.com/maycockwollam-netizen/Kinetic-Sdk-agents-/pull/167** (base `main`, open).
