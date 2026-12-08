@@ -18,7 +18,6 @@ import os
 import tempfile
 import threading
 import uuid
-from abc import ABC, abstractmethod
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
@@ -28,6 +27,7 @@ try:
 except ImportError:  # Source checkout or Python-only environment without extension.
     _kinetic_rs = None
 
+from kinetic_sdk.memory.embedding import EmbeddingClient
 from kinetic_sdk.memory.provider import (
     MemoryEntry,
     MemoryError,
@@ -39,32 +39,6 @@ from kinetic_sdk.memory.provider import (
     matches_scope,
     utcnow_iso,
 )
-from kinetic_sdk.secret import SecretValue
-
-
-class EmbeddingClient(ABC):
-    """Provider-neutral embedding API; implementations return one vector/text."""
-
-    @abstractmethod
-    def embed(self, texts: list[str]) -> list[list[float]]: ...
-
-
-class LiteLLMEmbeddingClient(EmbeddingClient):
-    """Lazy LiteLLM embedding wrapper (requires ``kinetic-agent-sdk[llm]``)."""
-
-    def __init__(self, model: str, api_key: str | SecretValue | None = None) -> None:
-        self.model, self._api_key = model, SecretValue(api_key) if isinstance(api_key, str) else api_key
-        try:
-            import litellm
-        except ImportError as exc:
-            raise ImportError("LiteLLMEmbeddingClient requires kinetic-agent-sdk[llm]") from exc
-        self._litellm = litellm
-
-    def embed(self, texts: list[str]) -> list[list[float]]:
-        kwargs: dict[str, Any] = {"model": self.model, "input": texts}
-        if self._api_key is not None:
-            kwargs["api_key"] = self._api_key.reveal()
-        return [item["embedding"] for item in self._litellm.embedding(**kwargs).data]
 
 
 class VectorMemory(MemoryProvider):

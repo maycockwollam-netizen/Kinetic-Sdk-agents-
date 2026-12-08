@@ -28,6 +28,7 @@ from kinetic_sdk.memory.consolidation import (
     NoopMemoryConsolidator,
     consolidate_episodic,
 )
+from kinetic_sdk.memory.embedding import EmbeddingClient, LiteLLMEmbeddingClient
 from kinetic_sdk.memory.inmemory import InMemoryMemory
 from kinetic_sdk.memory.json_file import JsonFileMemory
 from kinetic_sdk.memory.provider import (
@@ -40,11 +41,7 @@ from kinetic_sdk.memory.provider import (
     tokens,
 )
 from kinetic_sdk.memory.tool import MemoryForgetTool, MemoryInspectTool, MemoryTool
-from kinetic_sdk.memory.vector import (
-    EmbeddingClient,
-    LiteLLMEmbeddingClient,
-    VectorMemory,
-)
+from kinetic_sdk.memory.vector import VectorMemory
 
 __all__ = [
     "LLMMemoryConsolidator",
