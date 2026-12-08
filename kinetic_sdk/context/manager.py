@@ -188,8 +188,20 @@ class StructuredSummary:
     files_touched: list[str] = field(default_factory=list)
     errors_encountered: list[str] = field(default_factory=list)
     open_questions: list[str] = field(default_factory=list)
+    work_done: list[str] = field(default_factory=list)
+    work_remaining: list[str] = field(default_factory=list)
+    pending_tool_calls: list[str] = field(default_factory=list)
 
-    _FIELDS = ("goal", "decisions", "files_touched", "errors_encountered", "open_questions")
+    _FIELDS = (
+        "goal",
+        "decisions",
+        "files_touched",
+        "errors_encountered",
+        "open_questions",
+        "work_done",
+        "work_remaining",
+        "pending_tool_calls",
+    )
 
     def merged(self, newer: "StructuredSummary") -> "StructuredSummary":
         """Return a de-duplicated additive merge, preserving earlier findings."""
@@ -221,6 +233,9 @@ class StructuredSummary:
             "files_touched": "Tệp đã chạm",
             "errors_encountered": "Lỗi gặp phải",
             "open_questions": "Câu hỏi còn mở",
+            "work_done": "Đã hoàn thành",
+            "work_remaining": "Chưa hoàn thành",
+            "pending_tool_calls": "Tool đang chờ xử lý",
         }
         lines = [f"{labels[name]}: " + ("; ".join(getattr(self, name)) or "Không có") for name in self._FIELDS]
         return "Tóm tắt luỹ tiến:\n" + "\n".join(lines)
@@ -272,7 +287,10 @@ class ProgressiveSummarizer:
         instructions = (
             "Trích xuất thông tin mới từ đoạn hội thoại thành JSON hợp lệ, chỉ với "
             "các mảng chuỗi: goal, decisions, files_touched, errors_encountered, "
-            "open_questions. goal phải giữ nguyên văn mục tiêu/yêu cầu gốc của người dùng. "
+            "open_questions, work_done, work_remaining, pending_tool_calls. goal "
+            "phải giữ nguyên văn mục tiêu/yêu cầu gốc của người dùng. work_done: "
+            "công việc/tiến triển đã hoàn thành. work_remaining: việc chưa xong cần "
+            "làm tiếp. pending_tool_calls: tool call đang chờ kết quả. "
             "Không thêm thông tin mới. Không lặp lại tóm tắt cũ."
         )
         accumulated = previous or StructuredSummary()

@@ -170,6 +170,67 @@ def test_agent_valid_history_no_integrity_event():
     assert agent.observability_logger.get_events("context.integrity_failed") == []
 
 
+# --- P0 Assembly ----------------------------------------------------------
+
+
+def test_classify_message_original_summary_memory():
+    from kinetic_sdk.context import classify_message
+
+    assert classify_message({"role": "user", "content": "plain task"}) == "original"
+    assert classify_message({"role": "assistant", "content": []}) == "other"
+    assert classify_message({"role": "user", "content": "[Recalled memories]\n- x"}) == "memory"
+    assert classify_message({"role": "user", "content": "[5 tin nhắn trước đó đã được tóm tắt: ...]"}) == "summary"
+    assert classify_message({"role": "user", "content": "[3 tin nhắn trước đó đã được rút gọn]"}) == "summary"
+
+
+def test_build_system_prompt_matches_historical_behaviour():
+    from kinetic_sdk.context import build_system_prompt
+
+    assert build_system_prompt("sys", None) == "sys"
+    assert build_system_prompt(None, "task") == "task"
+    assert build_system_prompt("sys", "task") == "sys\n\ntask"
+    assert build_system_prompt("", None) == ""
+
+
+def test_assemble_request_deterministic_and_matches_for_llm():
+    from kinetic_sdk.context import assemble_request
+
+    state = ConversationState(system_prompt="sys")
+    state.messages.append(_user("hello"))
+    state.messages.append({"role": "user", "content": "[Recalled memories]\nremember"})
+    system, messages, stats = assemble_request(state)
+    # Same messages as for_llm + system append parity.
+    assert [m["content"] for m in messages] == [m["content"] for m in state.for_llm()[1]]
+    assert system == "sys"
+    assert stats["memory"] == 1 and stats["original"] == 1
+    # Deterministic: two calls identical.
+    assert assemble_request(state) == (system, messages, stats)
+    # Priority: system appended deterministically with a task append.
+    sys2, *_ = assemble_request(state, task_append="plan")
+    assert sys2 == "sys\n\nplan"
+
+
+def test_structured_summary_carries_done_remaining():
+    from kinetic_sdk.context import StructuredSummary
+
+    s = StructuredSummary(
+        work_done=["refactored X"],
+        work_remaining=["test Y"],
+        pending_tool_calls=["run tests"],
+    )
+    assert s.work_done == ["refactored X"]
+    assert s.work_remaining == ["test Y"]
+    assert s.pending_tool_calls == ["run tests"]
+    # New fields flow through from_value / merged / limited.
+    parsed = StructuredSummary.from_value(
+        {"work_done": ["a"], "work_remaining": ["b"], "open_questions": []}
+    )
+    assert parsed is not None and parsed.work_done == ["a"] and parsed.work_remaining == ["b"]
+    merged = s.merged(StructuredSummary(work_done=["new"], work_remaining=[]))
+    assert "new" in merged.work_done and "refactored X" in merged.work_done
+    assert "Đã hoàn thành" in s.to_prompt() and "Chưa hoàn thành" in s.to_prompt()
+
+
 # --- GĐ5 regression scenarios ----------------------------------------------
 
 
