@@ -27,7 +27,11 @@ from kinetic_sdk.llm.provider import (
     ProviderRegistry,
 )
 from kinetic_sdk.llm.resilience import ProviderHealthTracker, ProviderKey
-from kinetic_sdk.llm.routing.matching import match_matrix, required_met
+from kinetic_sdk.llm.routing.matching import (
+    match_matrix,
+    required_met,
+    resolve_capability,
+)
 from kinetic_sdk.llm.routing.requirements import RouterRequest
 
 #: circuit_state(provider_id, model) -> "open"|"half_open"|"closed"|None
@@ -176,6 +180,18 @@ def _build_and_filter(
             m.capability for m in matrix if m.required and not m.is_match
         ]
         reasons.append(f"missing required capability(s): {sorted(missing) or 'unknown'}")
+    # Explicitly forbidden capability: filter out models that declare one.
+    for name in request.forbidden_capabilities:
+        if resolve_capability(capabilities, name) is True:
+            reasons.append(f"forbidden capability {name}")
+    # Required input modality: must be supported; UNKNOWN fails closed.
+    for mod in request.input_modalities:
+        if capabilities is None or mod not in capabilities.input_modalities:
+            reasons.append(f"input modality {mod!r} not supported/unknown")
+    # Required output modality: the capability contract cannot confirm it, so a
+    # required output modality fails CLOSED (never assumed supported).
+    for mod in request.output_modalities:
+        reasons.append(f"output modality {mod!r} not supported/unknown")
     # Context window.
     if request.min_context_window is not None:
         ctx = _effective_context(candidate)

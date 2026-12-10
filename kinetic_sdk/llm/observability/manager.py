@@ -10,10 +10,11 @@ breaks LLM execution.
 
 from __future__ import annotations
 
+import asyncio
 import time
 from typing import Any, Mapping, Sequence
 
-from kinetic_sdk.llm.client import LLMClient
+from kinetic_sdk.llm.client import AsyncLLMClient, LLMClient
 from kinetic_sdk.llm.observability import (  # noqa: F401  (intra-package imports)
     context as _context,
 )
@@ -24,6 +25,13 @@ from kinetic_sdk.llm.observability.context import (
 )
 from kinetic_sdk.llm.observability.diagnostics import ErrorDiagnostics
 from kinetic_sdk.llm.observability.events import (
+    PROVIDER_STREAM_COMPLETED,
+    PROVIDER_STREAM_INTERRUPTED,
+    PROVIDER_STREAM_STARTED,
+    REQUEST_CANCELLED,
+    REQUEST_COMPLETED,
+    REQUEST_FAILED,
+    REQUEST_STARTED,
     EventSink,
     ObservabilityEvent,
     safe_attributes,
@@ -196,10 +204,32 @@ class ObservabilityManager:
     # --- integration ------------------------------------------------------
 
     def instrument(self, client: Any) -> Any:
-        """Wrap a sync :class:`LLMClient` to emit request/provider events."""
-        if not (self.config.tracer_enabled or self.config.events_enabled):
+        """Wrap a sync :class:`LLMClient` to emit request/provider events.
+
+        Also wired in METRICS-ONLY mode (tracing/events off): the wrapper emits
+        into the metric collector without exporting events, so counters/latency
+        still work.
+        """
+        if not (self.config.tracer_enabled or self.config.events_enabled
+                or self.config.metrics_enabled):
             return client
         return _TracingLLMClient(client, self)
+
+    def instrument_async(self, client: Any) -> Any:
+        """Wrap an :class:`AsyncLLMClient` to emit lifecycle events (async).
+
+        Preserves await/cancellation semantics; a sync client is bridged through
+        ``SyncToAsyncLLMClient`` first. When observability is fully disabled the
+        original client is returned unchanged.
+        """
+        if not (self.config.tracer_enabled or self.config.events_enabled
+                or self.config.metrics_enabled):
+            return client
+        if isinstance(client, AsyncLLMClient):
+            return _TracingAsyncLLMClient(client, self)
+        from kinetic_sdk.llm.async_client import SyncToAsyncLLMClient
+
+        return _TracingAsyncLLMClient(SyncToAsyncLLMClient(client), self)
 
     def diagnostics_for(self, exc: Exception, *, provider: str | None = None,
                         model: str | None = None, attempt_id: str | None = None) -> ErrorDiagnostics:
@@ -285,3 +315,57 @@ class _TracingLLMClient(LLMClient):
         if hasattr(self._inner, "count_tokens"):
             return self._inner.count_tokens(text)
         raise NotImplementedError(f"{type(self).__name__} cannot count tokens")
+
+
+class _TracingAsyncLLMClient(AsyncLLMClient):
+    """Async passthrough that emits lifecycle events/spans (best-effort)."""
+
+    def __init__(self, inner: AsyncLLMClient, manager: ObservabilityManager) -> None:
+        self._inner = inner
+        self._m = manager
+        self.model = getattr(inner, "model", "unknown")
+
+    async def chat(self, messages, tools=None, system=None, **kwargs):  # type: ignore[override]
+        ctx = current_context()
+        t0 = time.perf_counter()
+        span = self._m.start_span(ctx, "llm.chat", kind=SpanKind.CLIENT,
+                                  attributes={"provider": getattr(ctx, "provider", None),
+                                              "model": getattr(ctx, "model", None)})
+        self._m.emit(REQUEST_STARTED, ctx, operation="chat")
+        try:
+            response = await self._inner.chat(messages, tools, system, **kwargs)
+            self._m.end_span(span, status="ok")
+            self._m.emit(REQUEST_COMPLETED, ctx, duration_ms=(time.perf_counter() - t0) * 1000,
+                         input_tokens=response.usage.get("input_tokens"),
+                         output_tokens=response.usage.get("output_tokens"))
+            return response
+        except asyncio.CancelledError:
+            self._m.end_span(span, status="error", error="cancelled")
+            self._m.emit(REQUEST_CANCELLED, ctx, duration_ms=(time.perf_counter() - t0) * 1000,
+                         category="cancelled")
+            raise
+        except Exception as exc:  # noqa: BLE001 - record then re-raise
+            diag = self._m.diagnostics_for(exc, provider=getattr(ctx, "provider", None),
+                                           model=getattr(ctx, "model", None))
+            self._m.end_span(span, status="error", error=diag.summary)
+            self._m.emit(REQUEST_FAILED, ctx, duration_ms=(time.perf_counter() - t0) * 1000,
+                         category=diag.category, retryable=diag.retryable)
+            raise
+
+    async def chat_stream(self, messages, tools=None, system=None, **kwargs):  # type: ignore[override]
+        ctx = current_context()
+        self._m.emit(PROVIDER_STREAM_STARTED, ctx)
+        try:
+            async for event in self._inner.chat_stream(messages, tools, system, **kwargs):
+                yield event
+        except asyncio.CancelledError:
+            self._m.emit(PROVIDER_STREAM_INTERRUPTED, ctx, category="cancelled")
+            self._m.emit(REQUEST_CANCELLED, ctx, category="cancelled")
+            raise
+        except Exception as exc:  # noqa: BLE001
+            diag = self._m.diagnostics_for(exc, provider=getattr(ctx, "provider", None),
+                                           model=getattr(ctx, "model", None))
+            self._m.emit(PROVIDER_STREAM_INTERRUPTED, ctx, category=diag.category)
+            self._m.emit(REQUEST_FAILED, ctx, category=diag.category, retryable=diag.retryable)
+            raise
+        self._m.emit(PROVIDER_STREAM_COMPLETED, ctx)

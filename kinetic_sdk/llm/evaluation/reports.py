@@ -35,6 +35,7 @@ class EvaluationReport:
     latency_summary: Mapping[str, float] = field(default_factory=dict)
     cost_summary: Mapping[str, Any] = field(default_factory=dict)
     reliability_summary: Mapping[str, int] = field(default_factory=dict)
+    missing_responses: int = 0
     created_at: str = field(default_factory=_now)
 
     def to_dict(self) -> dict[str, Any]:
@@ -53,6 +54,7 @@ class EvaluationReport:
             "latency_summary": dict(self.latency_summary),
             "cost_summary": dict(self.cost_summary),
             "reliability_summary": dict(self.reliability_summary),
+            "missing_responses": self.missing_responses,
             "created_at": self.created_at,
         }
 
@@ -106,7 +108,9 @@ def build_report(
     weights: Mapping[str, float] | None = None,
     latencies: Sequence[float | None] = (),
     actual_costs: Sequence[str | None] = (),
+    actual_cost_currencies: Sequence[str | None] = (),
     retries_total: int = 0,
+    missing_responses: int = 0,
 ) -> EvaluationReport:
     from kinetic_sdk.llm.evaluation.models import EvalResult
     from kinetic_sdk.llm.evaluation.scorers import pass_rate as _pr
@@ -121,12 +125,21 @@ def build_report(
     if present:
         lat = {"count": len(present), "mean_ms": sum(present) / len(present),
                "min_ms": min(present), "max_ms": max(present)}
-    costs = [c for c in actual_costs if c is not None]
+    # Currency-safe cost aggregate: never sum across currencies.
+    indexed = list(enumerate(actual_costs))
+    costs = [(c, actual_cost_currencies[i] if i < len(actual_cost_currencies) else None)
+             for i, c in indexed if c is not None]
     cost_sum = {}
     if costs:
         from decimal import Decimal
-        total_dec = sum((Decimal(c) for c in costs), Decimal(0))
-        cost_sum = {"count": len(costs), "total": str(total_dec)}
+        currencies = {cur for _, cur in costs if cur}
+        if len(currencies) > 1:
+            cost_sum = {"mixed_currency": True, "count": len(costs),
+                        "currencies": sorted(currencies)}
+        else:
+            total_dec = sum((Decimal(c) for c, _ in costs), Decimal(0))
+            cost_sum = {"count": len(costs), "total": str(total_dec),
+                        "currency": next(iter(currencies), None)}
     rel = {"retries": retries_total}
     return EvaluationReport(
         run_id=run_id,
@@ -138,4 +151,5 @@ def build_report(
         overall_score=weighted_total(typed, weights),
         pass_rate=rate, passed=passed, total=total, coverage=cov,
         latency_summary=lat, cost_summary=cost_sum, reliability_summary=rel,
+        missing_responses=missing_responses,
     )

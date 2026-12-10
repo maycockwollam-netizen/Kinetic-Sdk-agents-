@@ -69,8 +69,14 @@ class StructuredOutputEvaluator(Evaluator):
             return EvalResult("structured_output", self.version, False, 0.0,
                               reason="response is not valid JSON", evidence={"error": str(exc)})
         if not isinstance(data, dict):
-            return EvalResult("structured_output", self.version, isinstance(data, list), 1.0 if isinstance(data, list) else 0.0,
-                              reason="expected object/array")
+            if self._required:
+                # required_keys only apply to objects; a non-object (incl. an
+                # empty array) cannot satisfy them and must NOT pass.
+                return EvalResult("structured_output", self.version, False, 0.0,
+                                  reason="expected an object (required_keys apply only to objects)")
+            return EvalResult("structured_output", self.version, isinstance(data, list),
+                              1.0 if isinstance(data, list) else 0.0,
+                              reason="expected array/object")
         missing = [k for k in self._required if k not in data]
         passed = not missing
         return EvalResult(
@@ -175,14 +181,19 @@ class CostEvaluator(Evaluator):
     id = "cost"
     version = "1"
 
-    def __init__(self, max_cost: str, *, use_actual: bool = True) -> None:
+    def __init__(self, max_cost: str, *, use_actual: bool = True, currency: str | None = None) -> None:
         self._max = _money(max_cost)
         self._actual = use_actual
+        self._currency = currency
 
     def evaluate(self, instance: EvalInstance) -> EvalResult:
         cost = instance.cost or {}
         if cost.get("unknown_cost"):
             return EvalResult("cost", self.version, False, 0.0, reason="cost unknown (not free)")
+        reported_currency = cost.get("currency")
+        if self._currency is not None and reported_currency is not None and reported_currency != self._currency:
+            return EvalResult("cost", self.version, False, 0.0,
+                              reason=f"currency mismatch: {reported_currency} != {self._currency}")
         key = "actual_cost" if self._actual else "estimated_cost"
         if self._actual and "actual_cost" not in cost:
             # do not silently use estimated as actual

@@ -69,7 +69,10 @@ def test_requirements_required_vs_preferred() -> None:
         "min_context_window": 32000, "max_output_tokens": 4096,
     })
     assert req.required_capabilities == frozenset({"tool_calling", "streaming"})
-    assert req.preferred_capabilities == frozenset({"vision"})
+    # Boolean False now means EXPLICITLY FORBIDDEN (never "preferred"): a model
+    # declaring vision is filtered out rather than rewarded for it.
+    assert req.forbidden_capabilities == frozenset({"vision"})
+    assert req.preferred_capabilities == frozenset()
     assert req.min_context_window == 32000
 
 
@@ -96,12 +99,15 @@ def _caps(**kw):
 
 def test_match_matrix_classifications() -> None:
     req = RequestAnalyzer.from_spec({"tool_calling": True, "vision": True, "streaming": False})
+    # Boolean False is now EXPLICITLY FORBIDDEN (a separate concern), so it is
+    # NOT part of the capability matrix.
+    assert "streaming" in req.forbidden_capabilities
     caps = _caps(supports_tool_calling=True, supports_streaming=True, supports_vision=False)
     matrix = match_matrix(req, caps)
     by = {m.capability: m.status for m in matrix}
     assert by["tool_calling"] is CapabilityMatchStatus.MATCH  # required + supported
     assert by["vision"] is CapabilityMatchStatus.NO_MATCH     # required + unsupported
-    assert by["streaming"] is CapabilityMatchStatus.MATCH     # preferred + supported
+    assert "streaming" not in by  # forbidden, not evaluated as match/preference
     # A required capability that does not match must fail the whole matrix.
     assert required_met(matrix) is False
     relaxed = [m for m in matrix if m.capability != "vision"]

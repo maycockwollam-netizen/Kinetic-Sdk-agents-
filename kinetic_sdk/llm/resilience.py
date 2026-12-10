@@ -75,6 +75,17 @@ from kinetic_sdk.llm.retry_policy import RetryBackoff
 
 logger = logging.getLogger(__name__)
 
+
+def _safe_notify(observer, info) -> None:
+    """Call an AttemptObserver, NEVER letting its exception cross into
+    provider execution/retry/circuit decisions (isolated diagnostics)."""
+    if observer is None:
+        return
+    try:
+        observer(info)
+    except Exception:  # noqa: BLE001
+        pass
+
 # Re-exported for convenience (callers may want the PR#182 types).
 LLMError = _LLMError
 
@@ -859,8 +870,7 @@ class ResilientLLMClient(_LLMBase):
         # helper that records the final outcome but always raises *exc*
         info.total_latency_ms = None
         _log_attempt(info)
-        if self._observer:
-            self._observer(info)
+        _safe_notify(self._observer, info)
         raise exc
 
     def _chat_with_retry(
@@ -923,8 +933,7 @@ class ResilientLLMClient(_LLMBase):
                     info.total_latency_ms = (time.monotonic() - start) * 1000
                     info.outcome = "success"
                     _log_attempt(info)
-                    if self._observer:
-                        self._observer(info)
+                    _safe_notify(self._observer, info)
                     return response
                 except DeadlineExceededError:
                     raise
@@ -945,8 +954,7 @@ class ResilientLLMClient(_LLMBase):
                     if not recoverable:
                         info.outcome = "permanent_error"
                         _log_attempt(info)
-                        if self._observer:
-                            self._observer(info)
+                        _safe_notify(self._observer, info)
                         raise wrapped
 
                     can_retry_here = attempt < self._policy.retry.max_attempts and self._still_viable(overall, budget)
@@ -971,8 +979,7 @@ class ResilientLLMClient(_LLMBase):
                         break  # -> next endpoint
                     info.outcome = "exhausted"
                     _log_attempt(info)
-                    if self._observer:
-                        self._observer(info)
+                    _safe_notify(self._observer, info)
                     raise wrapped
 
         # Loop ended without returning (shouldn't normally happen).
@@ -1456,8 +1463,7 @@ class AsyncResilientLLMClient(_AsyncBase):
                     info.total_latency_ms = (time.monotonic() - start) * 1000
                     info.outcome = "success"
                     _log_attempt(info)
-                    if self._observer:
-                        self._observer(info)
+                    _safe_notify(self._observer, info)
                     return response
                 except DeadlineExceededError:
                     raise
@@ -1476,8 +1482,7 @@ class AsyncResilientLLMClient(_AsyncBase):
                     if not recoverable:
                         info.outcome = "permanent_error"
                         _log_attempt(info)
-                        if self._observer:
-                            self._observer(info)
+                        _safe_notify(self._observer, info)
                         raise wrapped
                     remaining = self._remaining(overall, budget, loop)
                     can_retry_here = attempt < self._policy.retry.max_attempts and (remaining is None or remaining > 0)
@@ -1494,8 +1499,7 @@ class AsyncResilientLLMClient(_AsyncBase):
                         de.__cause__ = wrapped
                         info.outcome = "deadline"
                         _log_attempt(info)
-                        if self._observer:
-                            self._observer(info)
+                        _safe_notify(self._observer, info)
                         raise de
 
                     if ei < len(endpoints) - 1 and self._policy.fallback.enabled:
@@ -1504,8 +1508,7 @@ class AsyncResilientLLMClient(_AsyncBase):
                         break
                     info.outcome = "exhausted"
                     _log_attempt(info)
-                    if self._observer:
-                        self._observer(info)
+                    _safe_notify(self._observer, info)
                     raise wrapped
         final_exc = last_exc or RuntimeError("async resilience loop exhausted")
         info.outcome = "exhausted"

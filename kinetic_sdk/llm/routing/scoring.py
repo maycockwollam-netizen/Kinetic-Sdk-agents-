@@ -39,6 +39,40 @@ _DEFAULT_WEIGHTS = {
     "reliability": 0.12,
 }
 
+#: Public copy used by routers to overlay preferences (6.1 operational fields).
+DEFAULT_WEIGHTS = dict(_DEFAULT_WEIGHTS)
+
+
+def preference_weights(
+    request: Any = None, base: Mapping[str, float] | None = None
+) -> dict[str, float]:
+    """Per-request scoring weights derived from latency/cost/reliability prefers.
+
+    Makes the declared ``latency_preference`` / ``cost_preference`` /
+    ``reliability_preference`` fields OPERATIONAL: a ``low`` latency preference
+    boosts the latency dimension (and so on). ``medium`` / unset keep the base.
+    """
+    weights = dict(base) if base is not None else dict(DEFAULT_WEIGHTS)
+
+    def scale(key: str, factor: float) -> None:
+        weights[key] = max(0.0, weights.get(key, 0.0) * factor)
+
+    if request is None:
+        return weights
+    if request.latency_preference == "low":
+        scale("latency", 3.0)
+    elif request.latency_preference == "high":
+        scale("latency", 0.3)
+    if request.cost_preference == "low":
+        scale("cost", 3.0)
+    elif request.cost_preference == "high":
+        scale("cost", 0.3)
+    if request.reliability_preference == "high":
+        scale("reliability", 3.0)
+    elif request.reliability_preference == "low":
+        scale("reliability", 0.3)
+    return weights
+
 
 @dataclass(frozen=True)
 class ScoreBreakdown:

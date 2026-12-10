@@ -76,6 +76,16 @@ user prompts by default); no secrets are read; nothing is auto-sent to any
 external model (deterministic evaluators only; an LLM-as-judge is an OPT-OUT
 extension, not implemented here).
 
+## Hardening (PR #188)
+- `StructuredOutputEvaluator` with `required_keys` requires an OBJECT (an empty
+  array never passes); missing responses are COUNTED in the report (never
+  silently empty-string evaluated, never a pass); a run with zero results
+  reports pass_rate 0.0 (no vacuous PASS).
+- Regression `compare()` returns NOT_EVALUATED when no comparable metrics exist
+  (missing != zero; version mismatch already guards too).
+- `CostEvaluator(currency=...)` rejects currency mismatch; the report's cost
+  aggregate refuses to SUM mixed currencies (flags `mixed_currency`).
+
 ## Limitations
 - Latency/Cost/Reliability evaluators need the corresponding `EvalInstance`
   fields; a missing signal makes the evaluator fail explicitly (never "pass").
