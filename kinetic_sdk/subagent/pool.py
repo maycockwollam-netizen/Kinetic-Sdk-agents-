@@ -8,7 +8,9 @@ serial task.
 
 from __future__ import annotations
 
+import os
 import threading
+import warnings
 from collections import Counter
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
@@ -24,6 +26,51 @@ from kinetic_sdk.subagent.delegation import (
     unwrap_guarded_client,
 )
 from kinetic_sdk.subagent.manifest import SubagentSpec
+
+
+def warn_shared_inherited_tools(parent: Any, max_concurrency: int) -> None:
+    """Warn before a concurrent pool shares non-thread-safe inherited tools.
+
+    Every pool worker runs a sub-agent that inherits the parent's tools BY
+    OBJECT (unless ``isolate_tools=True``). With ``max_concurrency > 1``
+    those shared instances execute on different threads at the same time, so
+    a tool holding mutable state (``thread_safe=False``, no
+    ``clone_for_subagent``) can race. Mirrors the sync agent's
+    ``parallel_tool_execution`` gate: controlled by the same
+    ``KINETIC_ENFORCE_THREAD_SAFE`` env var (``warn`` default, ``error``
+    raises). ``isolate_tools=True`` turns this warning into a hard error in
+    ``spawn_subagent`` for non-thread-safe tools instead.
+    """
+    if max_concurrency <= 1:
+        return
+
+    # DelegateTool / AsyncDelegateTool / FileTool are ALWAYS cloned (and
+    # re-bound) per sub-agent by spawn_subagent, so they are never shared
+    # between concurrent workers — exclude them from the warning.
+    from kinetic_sdk.files.tool import FileTool
+    from kinetic_sdk.subagent.async_tool import AsyncDelegateTool
+    from kinetic_sdk.subagent.tool import DelegateTool
+
+    _cloned_types = (DelegateTool, AsyncDelegateTool, FileTool)
+    offending = sorted(
+        name
+        for name, tool in parent._tools.items()  # noqa: SLF001 - intra-SDK
+        if not isinstance(tool, _cloned_types)
+        and not getattr(tool, "thread_safe", False)
+    )
+    if not offending:
+        return
+    message = (
+        "SubagentPool runs inherited tools concurrently, but tool(s) "
+        f"{offending} have thread_safe=False and are SHARED between workers. "
+        "This may cause race conditions if they hold mutable state. Set "
+        "thread_safe=True, implement clone_for_subagent(), pass "
+        "isolate_tools=True, or reduce max_concurrency to 1. Set "
+        "KINETIC_ENFORCE_THREAD_SAFE=error to make this a hard error."
+    )
+    if os.environ.get("KINETIC_ENFORCE_THREAD_SAFE", "warn") == "error":
+        raise RuntimeError(message)
+    warnings.warn(message, RuntimeWarning, stacklevel=2)
 
 
 class SubagentResultMerger(Protocol):
@@ -95,6 +142,7 @@ class SubagentPool:
         *,
         llm_factory: Any | None = None,
         timeout: float | None = None,
+        isolate_tools: bool = False,
     ) -> list[DelegationResult | None]:
         """Run every spec with its description as the delegated task prompt.
 
@@ -107,7 +155,17 @@ class SubagentPool:
         (passed to :func:`as_completed`). On expiry a :class:`TimeoutError`
         is raised; already-running workers are not interrupted — the
         executor waits for them on shutdown.
+
+        ``isolate_tools`` is forwarded to each ``spawn_subagent``: ``True``
+        enforces the thread-safety contract for the inherited tool set
+        (only ``thread_safe`` tools are shared, cloneable tools are cloned
+        per worker, everything else raises) so concurrent workers never race
+        on one mutable tool instance. ``False`` (default) keeps the
+        historical shared-as-is behaviour and only warns when concurrency is
+        > 1 and a shared tool is not declared ``thread_safe``.
         """
+        if not isolate_tools:
+            warn_shared_inherited_tools(parent, self.max_concurrency)
         base_llm_override = (
             _SerializedLLMClient(unwrap_guarded_client(parent.llm))
             if llm_factory is None and self.max_concurrency > 1
@@ -127,6 +185,7 @@ class SubagentPool:
                     budget,
                     llm_factory=llm_factory,
                     _base_llm_override=base_llm_override,
+                    isolate_tools=isolate_tools,
                 )
                 future_to_idx[fut] = i
 
@@ -161,6 +220,7 @@ def spawn_subagent_pool(
     max_concurrency: int = 3,
     llm_factory: Any | None = None,
     timeout: float | None = None,
+    isolate_tools: bool = False,
 ) -> str:
     """Run independent agents concurrently, merge, then optionally verify.
 
@@ -175,6 +235,9 @@ def spawn_subagent_pool(
     ``parent.answer_verifier`` is configured, the existing parent
     verifier is reused for the merged text.  A rejected merge raises the same
     :class:`AnswerNotVerifiedError` path as a rejected final answer.
+
+    ``isolate_tools`` enforces the inherited-tool thread-safety contract for
+    concurrent workers (see :meth:`SubagentPool.run_all`).
     """
     budget = budget or SpawnBudget()
     pool = SubagentPool(max_concurrency=max_concurrency)
@@ -184,6 +247,7 @@ def spawn_subagent_pool(
         budget,
         llm_factory=llm_factory,
         timeout=timeout,
+        isolate_tools=isolate_tools,
     )
 
     merger = merger or _default_merge
@@ -288,6 +352,7 @@ def map_reduce_subagents(
     max_concurrency: int = 3,
     llm_factory: Any | None = None,
     timeout: float | None = None,
+    isolate_tools: bool = False,
 ) -> MapReduceOutcome:
     """Run *spec* concurrently over *items* (map) and collapse the results (reduce).
 
@@ -302,6 +367,8 @@ def map_reduce_subagents(
     small serial task.
     """
     budget = budget or SpawnBudget()
+    if not isolate_tools:
+        warn_shared_inherited_tools(parent, max_concurrency)
     base_override = (
         _SerializedLLMClient(unwrap_guarded_client(parent.llm))
         if llm_factory is None and max_concurrency > 1
@@ -321,6 +388,7 @@ def map_reduce_subagents(
                 budget,
                 llm_factory=llm_factory,
                 _base_llm_override=base_override,
+                isolate_tools=isolate_tools,
             )] = index
         for future in as_completed(list(futures), timeout=timeout):
             index = futures[future]

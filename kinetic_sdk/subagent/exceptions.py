@@ -41,6 +41,19 @@ class RepetitionLimitError(SubagentError):
     """
 
 
+class SubagentTimeoutError(SubagentError):
+    """A sub-agent did not finish within its wall-clock time budget.
+
+    Raised by :func:`~kinetic_sdk.subagent.delegation.run_subagent` /
+    :func:`~kinetic_sdk.subagent.async_delegation.run_async_subagent` when
+    the spawned agent takes longer than the caller's ``timeout`` seconds.
+    The caller thread returns immediately; the abandoned sub-agent is
+    signalled to cooperate via ``Agent.cancel()`` (a long in-flight LLM
+    call or tool call cannot be force-killed — it keeps charging the shared
+    budget until its own next boundary).
+    """
+
+
 # File-lock exceptions moved to the Workspace Engine (kinetic_sdk.workspace);
 # re-exported here for backward compatibility. They no longer subclass
 # SubagentError — locking is a workspace concern, not a subagent concern.

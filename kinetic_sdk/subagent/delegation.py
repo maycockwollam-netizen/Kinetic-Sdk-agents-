@@ -37,6 +37,7 @@ context.
 from __future__ import annotations
 
 import logging
+import threading
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -57,6 +58,7 @@ from kinetic_sdk.subagent.exceptions import (
     BudgetExceededError,
     RepetitionLimitError,
     SubagentError,
+    SubagentTimeoutError,
 )
 from kinetic_sdk.subagent.guard import (  # noqa: F401 - re-exports for backward compat
     BACK_PRESSURE_AT_REMAINING,
@@ -97,6 +99,8 @@ def classify_subagent_error(exc: Exception) -> "SubagentStatus":
         return SubagentStatus.BUDGET_EXCEEDED
     if isinstance(exc, RepetitionLimitError):
         return SubagentStatus.REPETITION_LIMIT
+    if isinstance(exc, SubagentTimeoutError):
+        return SubagentStatus.TIMED_OUT
     return SubagentStatus.ERROR
 
 #: ``agent_id_for`` lives in the Agent Engine (kinetic_sdk.agent.identity) and
@@ -114,7 +118,7 @@ class SubagentStatus(str, Enum):  # noqa: D101 - values are self-explanatory
     ERROR = "error"
     BUDGET_EXCEEDED = "budget_exceeded"
     REPETITION_LIMIT = "repetition_limit"
-    #: Reserved for a wall-clock per-subagent timeout (later version).
+    #: Set when a sub-agent did not finish within ``run_subagent(timeout=...)``.
     TIMED_OUT = "timed_out"
 
 
@@ -379,15 +383,31 @@ def run_subagent(
     _base_llm_override: LLMClient | None = None,
     isolate_tools: bool = False,
     context: str | None = None,
+    timeout: float | None = None,
 ) -> DelegationResult:
     """Spawn the sub-agent and run it to completion on *task_prompt*.
 
     Returns a :class:`DelegationResult` carrying ONLY the sub-agent's final
     message. Guardrail failures (:class:`BudgetExceededError`,
-    :class:`RepetitionLimitError`) propagate to the caller — turning them
-    into a ``ToolResult`` is ``DelegateTool``'s job, so direct callers can
-    also handle them programmatically. Every outcome (completed, blocked,
-    crashed) is written to the shared audit log as ``subagent_finished``.
+    :class:`RepetitionLimitError`, :class:`SubagentTimeoutError`) propagate to
+    the caller — turning them into a ``ToolResult`` is ``DelegateTool``'s job,
+    so direct callers can also handle them programmatically. Every outcome
+    (completed, blocked, crashed, timed out) is written to the shared audit
+    log as ``subagent_finished``.
+
+    ``timeout`` (wall-clock seconds; ``None`` = no deadline) bounds how long
+    the whole sub-agent run is allowed to take. On expiry the child is asked
+    to stop cooperatively (:meth:`~kinetic_sdk.agent.agent.Agent.cancel`) and
+    :class:`SubagentTimeoutError` is raised; a long in-flight LLM/tool call
+    cannot be force-killed, so the abandoned worker may keep charging the
+    shared budget until its own next boundary (same caveat as the
+    orchestrator's batch deadline).
+
+    The child always runs on its OWN thread rather than the caller's Python
+    stack: a deep delegate->delegate->... chain therefore never hits the
+    interpreter recursion limit before the shared ``budget`` trips (the tree
+    can only be as deep as the budget allows). The thread is a daemon, so an
+    abandoned timed-out worker never blocks interpreter exit.
     """
     sub_agent = spawn_subagent(
         parent_agent,
@@ -403,34 +423,78 @@ def run_subagent(
     status = SubagentStatus.SUCCESS
     data: Any = None
     error: str | None = None
-    try:
-        if spec.result_schema:
-            # Structured handoff: the child is asked to return a value that
-            # matches `result_schema`; the parsed value rides back in `data`.
-            final_message = sub_agent.run(task_prompt, output_schema=spec.result_schema)
-            data = sub_agent.structured_output
-            explicit = _status_from_data(data)
-            if explicit is not None:
-                status = explicit
-            elif data is None:
-                # A schema was requested but not produced (parse/validate
-                # failed after the retries) — surface it as an error, not a
-                # silent success.
-                status = SubagentStatus.ERROR
-                error = "sub-agent did not produce a result matching result_schema"
-        else:
-            final_message = sub_agent.run(task_prompt)
-    except BudgetExceededError as exc:
-        _audit_finish(parent_agent, spec, agent_id, "budget_exceeded", str(exc))
-        raise
-    except RepetitionLimitError as exc:
-        _audit_finish(parent_agent, spec, agent_id, "repetition_limit", str(exc))
-        raise
-    except Exception as exc:  # noqa: BLE001 - audit before re-raising
+
+    holder: dict[str, Any] = {}
+    done = threading.Event()
+
+    def _run_child() -> None:
+        try:
+            if spec.result_schema:
+                # Structured handoff: the child is asked to return a value
+                # that matches `result_schema`; the parsed value rides back
+                # in `data`.
+                holder["final_message"] = sub_agent.run(
+                    task_prompt, output_schema=spec.result_schema
+                )
+                holder["data"] = sub_agent.structured_output
+            else:
+                holder["final_message"] = sub_agent.run(task_prompt)
+        except BaseException as exc:  # noqa: BLE001 - captured across threads
+            holder["exc"] = exc
+        finally:
+            done.set()
+
+    worker = threading.Thread(
+        target=_run_child,
+        name=f"kinetic-subagent-{spec.name}",
+        daemon=True,
+    )
+    worker.start()
+    if timeout is None:
+        worker.join()
+    else:
+        worker.join(timeout)
+
+    if worker.is_alive():
+        # Wall-clock deadline hit. The child keeps running (Python cannot
+        # kill a thread) but is asked to stop at its next boundary; its late
+        # result is never collected.
+        sub_agent.cancel()
         _audit_finish(
-            parent_agent, spec, agent_id, "error", f"{type(exc).__name__}: {exc}"
+            parent_agent,
+            spec,
+            agent_id,
+            "timed_out",
+            f"did not finish within {timeout}s",
         )
-        raise
+        raise SubagentTimeoutError(
+            f"Sub-agent {spec.name!r} did not finish within {timeout}s"
+        )
+
+    exc = holder.get("exc")
+    if exc is not None:
+        if isinstance(exc, BudgetExceededError):
+            _audit_finish(parent_agent, spec, agent_id, "budget_exceeded", str(exc))
+        elif isinstance(exc, RepetitionLimitError):
+            _audit_finish(parent_agent, spec, agent_id, "repetition_limit", str(exc))
+        else:
+            _audit_finish(
+                parent_agent, spec, agent_id, "error", f"{type(exc).__name__}: {exc}"
+            )
+        raise exc
+
+    final_message = holder.get("final_message", "")
+    if spec.result_schema:
+        # A schema was requested but not produced (parse/validate failed
+        # after the retries) — surface it as an error, not a silent success.
+        data = holder.get("data")
+        explicit = _status_from_data(data)
+        if explicit is not None:
+            status = explicit
+        elif data is None:
+            status = SubagentStatus.ERROR
+            error = "sub-agent did not produce a result matching result_schema"
+
     _audit_finish(parent_agent, spec, agent_id, "completed", final_message)
     return DelegationResult(
         final_message=final_message,

@@ -16,6 +16,7 @@ the per-agent breaker inside ``chat()`` — the async loop re-raises out of
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import uuid
 from datetime import datetime, timezone
@@ -43,6 +44,7 @@ from kinetic_sdk.subagent.exceptions import (
     BudgetExceededError,
     RepetitionLimitError,
     SubagentError,
+    SubagentTimeoutError,
 )
 from kinetic_sdk.subagent.guard import (
     _GuardedAsyncLLMClient,
@@ -64,6 +66,8 @@ def spawn_async_subagent(
     max_consecutive_repeats: int = DEFAULT_MAX_CONSECUTIVE_REPEATS,
     llm_factory: AsyncLLMFactory | None = None,
     context: str | None = None,
+    _base_llm_override: AsyncLLMClient | None = None,
+    isolate_tools: bool = False,
 ) -> AsyncAgent:
     """Build the async sub-agent for *spec* (does NOT run it).
 
@@ -75,8 +79,21 @@ def spawn_async_subagent(
     already-guarded parent client is unwrapped first (otherwise every call
     would be charged twice and the parent's breaker would see the child's
     calls).
+
+    ``_base_llm_override`` is the async twin of the sync spawn's override —
+    used by concurrent pools to hand every worker its own (lock-wrapped)
+    client while keeping the worker's spec/model resolution intact.
+
+    ``isolate_tools`` enforces the inherited-tool thread-safety contract
+    (only ``thread_safe`` tools are shared, cloneable tools are cloned,
+    everything else raises) — async workers execute sync tools through
+    :func:`asyncio.to_thread`, which can genuinely run concurrently.
     """
-    base_llm = parent_agent.llm
+    base_llm = (
+        _base_llm_override
+        if _base_llm_override is not None
+        else parent_agent.llm
+    )
     if isinstance(base_llm, _GuardedAsyncLLMClient):
         base_llm = base_llm.inner
     requested_model = spec.model or getattr(base_llm, "model", None)
@@ -129,8 +146,18 @@ def spawn_async_subagent(
             file_clone = tool._clone_for()  # noqa: SLF001
             file_tool_clones.append(file_clone)
             tools.append(file_clone)
-        else:
+        elif not isolate_tools or getattr(tool, "thread_safe", False):
+            # Default: share. In strict mode, only thread-safe tools are shared.
             tools.append(tool)
+        else:
+            try:
+                tools.append(tool.clone_for_subagent())
+            except NotImplementedError as exc:
+                raise SubagentError(
+                    f"Tool {tool.name!r} cannot be shared across sub-agents: "
+                    "it has no thread_safe=True declaration and does not "
+                    f"implement clone_for_subagent(). {exc}"
+                ) from exc
 
     sub_agent = AsyncAgent(
         llm=guarded_llm,
@@ -228,12 +255,26 @@ async def run_async_subagent(
     max_consecutive_repeats: int = DEFAULT_MAX_CONSECUTIVE_REPEATS,
     llm_factory: AsyncLLMFactory | None = None,
     context: str | None = None,
+    timeout: float | None = None,
+    _base_llm_override: AsyncLLMClient | None = None,
+    isolate_tools: bool = False,
 ) -> DelegationResult:
     """Spawn the async sub-agent and await its run to completion.
 
-    Guardrail failures propagate (``AsyncDelegateTool`` maps them to error
-    results), every outcome is audit-logged as ``subagent_finished`` on the
-    shared audit logger — exactly like the sync path.
+    Guardrail failures (:class:`BudgetExceededError`,
+    :class:`RepetitionLimitError`, :class:`SubagentTimeoutError`) propagate
+    (``AsyncDelegateTool`` maps them to error results), every outcome is
+    audit-logged as ``subagent_finished`` on the shared audit logger —
+    exactly like the sync path.
+
+    ``timeout`` (wall-clock seconds; ``None`` = no deadline) bounds the whole
+    run. The child always runs as its OWN asyncio task, so on expiry
+    :func:`asyncio.wait_for` cancels it (cooperative at the next ``await``),
+    the child is told to stop via :meth:`AsyncAgent.cancel`, and
+    :class:`SubagentTimeoutError` is raised with ``subagent_finished =
+    timed_out``. Running the child as a task (rather than awaiting it
+    directly) also means a deep recursively-nested delegation chain never
+    builds an unbounded Python await-stack before the shared budget trips.
     """
     sub_agent = spawn_async_subagent(
         parent_agent,
@@ -242,25 +283,43 @@ async def run_async_subagent(
         max_consecutive_repeats=max_consecutive_repeats,
         llm_factory=llm_factory,
         context=context,
+        _base_llm_override=_base_llm_override,
+        isolate_tools=isolate_tools,
     )
     agent_id = async_agent_id_for(sub_agent)
     status = SubagentStatus.SUCCESS
     data: Any = None
     error: str | None = None
-    try:
+
+    async def _run_child() -> tuple[str, Any]:
         if spec.result_schema:
             final_message = await sub_agent.run(
                 task_prompt, output_schema=spec.result_schema
             )
-            data = sub_agent.structured_output
-            explicit = _status_from_data(data)
-            if explicit is not None:
-                status = explicit
-            elif data is None:
-                status = SubagentStatus.ERROR
-                error = "sub-agent did not produce a result matching result_schema"
-        else:
-            final_message = await sub_agent.run(task_prompt)
+            return final_message, sub_agent.structured_output
+        final_message = await sub_agent.run(task_prompt)
+        return final_message, None
+
+    try:
+        # wait_for always runs the child in ITS OWN task (even with no
+        # deadline), which breaks the await-stack the way a separate thread
+        # breaks the sync call-stack — a deep recursive delegation chain
+        # stays bounded by the shared budget instead of the interpreter.
+        final_message, data = await asyncio.wait_for(_run_child(), timeout)
+    except asyncio.TimeoutError as exc:
+        # wait_for already cancelled the child task; ask the (possibly still
+        # thread-bridged) run loop to stop at its next boundary too.
+        sub_agent.cancel()
+        _audit_finish_async(
+            parent_agent,
+            spec,
+            agent_id,
+            "timed_out",
+            f"did not finish within {timeout}s",
+        )
+        raise SubagentTimeoutError(
+            f"Sub-agent {spec.name!r} did not finish within {timeout}s"
+        ) from exc
     except BudgetExceededError as exc:
         _audit_finish_async(parent_agent, spec, agent_id, "budget_exceeded", str(exc))
         raise
@@ -272,6 +331,15 @@ async def run_async_subagent(
             parent_agent, spec, agent_id, "error", f"{type(exc).__name__}: {exc}"
         )
         raise
+
+    if spec.result_schema:
+        explicit = _status_from_data(data)
+        if explicit is not None:
+            status = explicit
+        elif data is None:
+            status = SubagentStatus.ERROR
+            error = "sub-agent did not produce a result matching result_schema"
+
     _audit_finish_async(parent_agent, spec, agent_id, "completed", final_message)
     return DelegationResult(
         final_message=final_message,

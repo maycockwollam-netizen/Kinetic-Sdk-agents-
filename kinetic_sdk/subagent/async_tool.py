@@ -61,6 +61,7 @@ class AsyncDelegateTool(Tool):
         llm_factory: AsyncLLMFactory | None = None,
         charge_root_tool_calls: bool = False,
         failure_policy: SubagentFailurePolicy | None = None,
+        timeout: float | None = None,
     ) -> None:
         if isinstance(subagents, Mapping):
             specs = dict(subagents)
@@ -82,6 +83,7 @@ class AsyncDelegateTool(Tool):
         self._llm_factory = llm_factory
         self._charge_root_tool_calls = charge_root_tool_calls
         self._failure_policy = failure_policy
+        self._timeout = timeout
         self._parent: AsyncAgent | None = None
 
         catalogue = "\n".join(
@@ -147,6 +149,8 @@ class AsyncDelegateTool(Tool):
             budget=budget,
             max_consecutive_repeats=self._max_consecutive_repeats,
             llm_factory=self._llm_factory,
+            failure_policy=self._failure_policy,
+            timeout=self._timeout,
         )
 
     def execute(self, **_: object) -> ToolResult:
@@ -187,6 +191,7 @@ class AsyncDelegateTool(Tool):
                 self.budget,
                 max_consecutive_repeats=self._max_consecutive_repeats,
                 llm_factory=self._llm_factory,
+                timeout=self._timeout,
             )
         except (BudgetExceededError, RepetitionLimitError) as exc:
             logger.warning("Delegation to %r blocked: %s", spec.name, exc)

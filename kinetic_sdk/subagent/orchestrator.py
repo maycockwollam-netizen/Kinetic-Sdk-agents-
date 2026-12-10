@@ -43,6 +43,7 @@ from kinetic_sdk.event.bus import Event, EventBus
 from kinetic_sdk.subagent.budget import SpawnBudget
 from kinetic_sdk.subagent.delegation import run_subagent, unwrap_guarded_client
 from kinetic_sdk.subagent.manifest import SubagentSpec
+from kinetic_sdk.subagent.pool import warn_shared_inherited_tools
 
 
 @dataclass(frozen=True)
@@ -120,6 +121,7 @@ class SubagentOrchestrator:
         llm_factory: Any | None = None,
         retry_on_failure: int = 0,
         timeout: float | None = None,
+        isolate_tools: bool = False,
     ) -> list[OrchestrationResult]:
         """Dispatch *tasks* (each naming its spec) and return per-task results.
 
@@ -148,6 +150,8 @@ class SubagentOrchestrator:
                     f"unknown sub-agent {task.subagent!r} "
                     f"(registered: {sorted(self.specs)})"
                 )
+        if not isolate_tools:
+            warn_shared_inherited_tools(self.parent, self.max_concurrency)
 
         base_llm_override = None
         # Workers share the parent client through a lock when none is given.
@@ -164,7 +168,7 @@ class SubagentOrchestrator:
             for index, task in enumerate(tasks):
                 self._bump_started(index, task, attempt=1)
                 futures[executor.submit(
-                    self._run_attempt, task, budget, llm_factory, base_llm_override
+                    self._run_attempt, task, budget, llm_factory, base_llm_override, isolate_tools
                 )] = index
 
             try:
@@ -176,7 +180,7 @@ class SubagentOrchestrator:
                         # One retry, same spec, then give up.
                         self._bump_retry(index, task)
                         a2, s2, f2, e2, retry_agent_id = self._run_attempt(
-                            task, budget, llm_factory, base_llm_override
+                            task, budget, llm_factory, base_llm_override, isolate_tools
                         )
                         attempts, success, final, error = attempts + a2, s2, f2, e2
                         agent_id = retry_agent_id  # keep the agent that actually produced the result
@@ -218,6 +222,7 @@ class SubagentOrchestrator:
         budget: SpawnBudget,
         llm_factory: Any,
         base_llm_override: Any,
+        isolate_tools: bool,
     ) -> tuple[int, bool, str, str | None, str | None]:
         spec = self.specs[task.subagent]
         try:
@@ -228,6 +233,7 @@ class SubagentOrchestrator:
                 budget,
                 llm_factory=llm_factory,
                 _base_llm_override=base_llm_override,
+                isolate_tools=isolate_tools,
             )
             return 1, True, result.final_message, None, result.agent_id
         except Exception as exc:  # noqa: BLE001 - isolation: one failure is not fatal

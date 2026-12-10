@@ -37,11 +37,17 @@ class DelegateBatchTool(Tool):
         max_concurrency: Pool size (default 3).
         max_consecutive_repeats: Per-worker circuit breaker.
         llm_factory: Forwarded to the pool; gives each worker its own client.
+        isolate_tools: Enforce the inherited-tool thread-safety contract for
+            concurrent workers (see :meth:`SubagentPool.run_all`).
 
     The tool must be bound (``bind``) to its owning agent before use.
     """
 
     name = BATCH_TOOL_NAME
+    # Stateless after bind(): execute only reads the immutable spec registry
+    # and the (thread-safe) budget and builds a local pool, so it is safe for
+    # concurrent sub-agents to share one instance.
+    thread_safe = True
 
     def __init__(
         self,
@@ -51,6 +57,7 @@ class DelegateBatchTool(Tool):
         max_concurrency: int = 3,
         max_consecutive_repeats: int = 3,
         llm_factory: Any | None = None,
+        isolate_tools: bool = False,
     ) -> None:
         if isinstance(subagents, Mapping):
             specs = dict(subagents)
@@ -69,6 +76,7 @@ class DelegateBatchTool(Tool):
         self._max_concurrency = max_concurrency
         self._max_consecutive_repeats = max_consecutive_repeats
         self._llm_factory = llm_factory
+        self._isolate_tools = isolate_tools
         self._parent: Agent | None = None
 
         catalogue = "\n".join(
@@ -149,6 +157,7 @@ class DelegateBatchTool(Tool):
                 specs,
                 self.budget,
                 llm_factory=self._llm_factory,
+                isolate_tools=self._isolate_tools,
             )
         except BudgetExceededError as exc:
             return ToolResult(error=f"delegate_batch aborted: {exc}")
