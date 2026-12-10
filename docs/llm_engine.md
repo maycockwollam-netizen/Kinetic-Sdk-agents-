@@ -187,7 +187,17 @@ bounded concurrency, capability-checked fallback and provider health tracking
 for the full Reader. It does NOT change the base `LiteLLMClient`/agent loop;
 backward compatible.
 
-## 8. Remaining enterprise roadmap (NOT this PR)
+## 8. Provider Infrastructure (PR #184)
+`kinetic_sdk/llm/provider/` adds a provider-independent layer above the
+conversation contract: adapter contract + lifecycle (`ProviderAdapter`,
+`Provider`, `ProviderLifecycle`), `ProviderRegistry`, `ModelCatalog`, a
+native OpenAI-compatible adapter (`OpenAICompatibleAdapter`, no SDK/litellm,
+injectable transport), a LiteLLM adapter (upgrade of the existing client), and
+a shared conformance battery (`ProviderConformanceSuite`). Agent & Reliability
+layers are untouched — providers expose plain `LLMClient`. Full Reader +
+guides in `docs/llm_provider_infrastructure.md`.
+
+## 9. Remaining enterprise roadmap (NOT this PR)
 - Root-run cost/token/time budgets (the subagent `SpawnBudget` and `RunBudget`
   already exist; extending to the LLM layer).
 - OTel/metrics export; external tracing.

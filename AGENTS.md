@@ -434,6 +434,31 @@ behind alias `kinetic-classifier-v1` — never leak the real model name.
   1 pre-existing `test_slash_trace_after_run` (TUI `textual`) fail. Reader:
   `docs/llm_resilience.md`.
 
+## LLM provider infrastructure (PR #184, 2026-12)
+- `kinetic_sdk/llm/provider/` — provider-independent layer above LLMClient:
+  - `model.py`: `ProviderConfig`/`ProviderEndpoint`/`ProviderCredentials`
+    (secret-safe, `to_dict` never leaks, plaintext-http-to-non-loopback
+    rejected) + aliases `ProviderCapabilities`/`ProviderMetadata` to PR #182 types.
+  - `base.py`: `ProviderAdapter` (identity/validate/build_client/lifecycle),
+    `Provider` (lazy client build, status, health, close), `ProviderLifecycle`
+    (one bad provider never blocks others).
+  - `registry.py`: `ProviderRegistry` + `default_registry()` (openai_compatible,
+    litellm); deterministic, thread-safe, duplicate rejected unless replace.
+  - `catalog.py`: `ModelCatalog`/`ModelInfo` (operator-owned, not pre-filled;
+    unknown model -> `ModelCatalogError`; heuristic fallback for capabilities).
+  - `adapters/openai_compatible.py`: native OpenAI Chat Completions (no SDK, no
+    litellm, injectable transport; reuses LiteLLMClient translate/parse via
+    SimpleNamespace normalisation; errors via PR #182 taxonomy). Streaming is
+    buffered-network (correct events, not incremental — documented).
+  - `adapters/litellm.py`: `LiteLLMAdapter` upgrade (litellm optional+lazy;
+    covers Anthropic/Gemini families via model strings). Agent/Resilience
+    unchanged (providers expose plain LLMClient).
+  - `conformance.py`: `ProviderConformanceSuite` + `FakeOpenAIServer` (6/6 on
+    native adapter). Custom-provider example: `examples/custom_provider.py`.
+- Test: `tests/test_llm_provider_infrastructure.py` (20). Full suite 1915
+  baseline +20 = 1935 expected; only pre-existing TUI fail. Reader:
+  `docs/llm_provider_infrastructure.md`.
+
 ## MCP (Stage 4 — DONE)
 - `mcp/protocol.py` — JSON-RPC 2.0 message layer: `JsonRpcRequest`/
   `JsonRpcResponse`/`JsonRpcNotification` dataclasses, `encode` (one message
