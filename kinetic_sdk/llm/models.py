@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from typing import Any, Literal
+from typing import Any, Literal, get_args
 
 #: Role of a message in the conversation.
 Role = Literal["system", "user", "assistant", "tool"]
@@ -19,6 +19,8 @@ Role = Literal["system", "user", "assistant", "tool"]
 LLMErrorCategory = Literal[
     "transient", "context_overflow", "auth", "quota", "content_policy", "invalid", "unknown"
 ]
+
+_LLM_ERROR_CATEGORIES = frozenset(get_args(LLMErrorCategory))
 
 _CONTEXT_OVERFLOW_RE = re.compile(
     r"context window|context length|context limit|too long|maximum length|"
@@ -42,7 +44,14 @@ def classify_llm_error(exc: Exception) -> LLMErrorCategory:
     reference), so the status code plus message/class-name heuristics decide
     the right action: retry (transient), compact the context, switch key /
     model (auth/quota), never retry (invalid/content policy), or unknown.
+
+    Errors wrapped by :func:`~kinetic_sdk.llm.errors.to_llm_error` carry an
+    authoritative ``category`` derived at wrap time; it takes precedence so a
+    wrapper never re-classifies into a different bucket.
     """
+    wrapped = getattr(exc, "category", None)
+    if wrapped in _LLM_ERROR_CATEGORIES:
+        return wrapped  # type: ignore[return-value]
     status = getattr(exc, "status_code", None)
     text = f"{type(exc).__name__}: {exc}".lower()
     if isinstance(status, int):

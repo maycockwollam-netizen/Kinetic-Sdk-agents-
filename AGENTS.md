@@ -396,6 +396,24 @@ behind alias `kinetic-classifier-v1` — never leak the real model name.
 - Tests for the client mock `litellm.completion` (see `tests/test_litellm_client.py`);
   the agent tests still mock via the `LLMClient` interface (`MockLLM`).
 
+## LLM Engine foundation: error taxonomy + capabilities (PR #1, 2026-12)
+- `llm/errors.py` — unified error hierarchy (`LLMError` + permanent/transient
+  clusters incl. `RateLimitError`, `AuthenticationError`, `ModelNotFoundError`,
+  `ContextWindowExceededError`, `StreamInterruptedError`, ...), `to_llm_error`
+  (wrap raw provider error, preserve `__cause__`/status/provider, secret-
+  redact, map by coarse category then status/message markers), and
+  `is_retryable_error`. `models.classify_llm_error` now honours a wrapped
+  error's `.category` first, so retry/fallback logic works on wrapped errors
+  unchanged. Leaf module (imports cleanly without litellm).
+- `llm/capabilities.py` — `LLMModelCapabilities` (immutable flags/sizes),
+  `LLMProviderMetadata`, `CapabilityRegistry` (exact-key + regex overrides
+  layered over a conservative family heuristic; app owns the truth — never
+  hardcode the whole model table in router logic), `model_capabilities`,
+  `provider_of_model`.
+- `docs/llm_engine.md` — Phase A audit + per-module readers + verified test
+  results. Full suite: 1875 passed (pre-existing `test_slash_trace_after_run`
+  still needs the optional `textual` dep and is unrelated).
+
 ## MCP (Stage 4 — DONE)
 - `mcp/protocol.py` — JSON-RPC 2.0 message layer: `JsonRpcRequest`/
   `JsonRpcResponse`/`JsonRpcNotification` dataclasses, `encode` (one message
