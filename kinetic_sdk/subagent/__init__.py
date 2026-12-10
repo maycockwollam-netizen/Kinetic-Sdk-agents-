@@ -51,11 +51,18 @@ Minimal example::
     root.run("Compare the two designs and recommend one.")
 """
 
+from kinetic_sdk.subagent.async_batch_tool import AsyncDelegateBatchTool
 from kinetic_sdk.subagent.async_delegation import (
     AsyncLLMFactory,
     async_agent_id_for,
     run_async_subagent,
     spawn_async_subagent,
+)
+from kinetic_sdk.subagent.async_orchestrator import AsyncSubagentOrchestrator
+from kinetic_sdk.subagent.async_pool import (
+    AsyncSubagentPool,
+    map_reduce_async_subagents,
+    spawn_async_subagent_pool,
 )
 from kinetic_sdk.subagent.async_tool import AsyncDelegateTool
 from kinetic_sdk.subagent.batch_tool import BATCH_TOOL_NAME, DelegateBatchTool
@@ -84,6 +91,7 @@ from kinetic_sdk.subagent.exceptions import (
     RepetitionLimitError,
     SubagentError,
     SubagentSpecError,
+    SubagentTimeoutError,
     TokenExceededError,
 )
 from kinetic_sdk.subagent.filelock import (
@@ -153,8 +161,11 @@ __all__ = [
     "SubagentNode",
     "map_reduce_subagents",
     "reconstruct_delegation_tree",
+    "AsyncDelegateBatchTool",
     "AsyncDelegateTool",
     "AsyncLLMFactory",
+    "AsyncSubagentOrchestrator",
+    "AsyncSubagentPool",
     "BudgetExceededError",
     "CostExceededError",
     "DEFAULT_LOCK_LEASE_SECONDS",
@@ -176,8 +187,11 @@ __all__ = [
     "SubagentResultMerger",
     "SubagentSpec",
     "SubagentSpecError",
+    "SubagentTimeoutError",
     "TokenExceededError",
     "load_subagent_spec",
+    "map_reduce_async_subagents",
+    "spawn_async_subagent_pool",
     "SUBAGENT_MAX_NAME_LENGTH",
     "SUBAGENT_NAME_PATTERN",
     "agent_id_for",

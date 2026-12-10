@@ -88,6 +88,7 @@ class DelegateTool(Tool):
         llm_factory: LLMFactory | None = None,
         charge_root_tool_calls: bool = False,
         failure_policy: SubagentFailurePolicy | None = None,
+        timeout: float | None = None,
     ) -> None:
         if isinstance(subagents, Mapping):
             specs = dict(subagents)
@@ -109,6 +110,7 @@ class DelegateTool(Tool):
         self._llm_factory = llm_factory
         self._charge_root_tool_calls = charge_root_tool_calls
         self._failure_policy = failure_policy
+        self._timeout = timeout
         self._parent: Agent | None = None
 
         catalogue = "\n".join(
@@ -178,6 +180,8 @@ class DelegateTool(Tool):
             budget=budget,
             max_consecutive_repeats=self._max_consecutive_repeats,
             llm_factory=self._llm_factory,
+            failure_policy=self._failure_policy,
+            timeout=self._timeout,
         )
 
     # Named-parameter signature by design: the agent loop always invokes
@@ -214,6 +218,7 @@ class DelegateTool(Tool):
                 self.budget,
                 max_consecutive_repeats=self._max_consecutive_repeats,
                 llm_factory=self._llm_factory,
+                timeout=self._timeout,
             )
         except (BudgetExceededError, RepetitionLimitError) as exc:
             logger.warning("Delegation to %r blocked: %s", spec.name, exc)

@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import threading
 import time
+import warnings
 from concurrent.futures import ThreadPoolExecutor
+from typing import Any
 
 import pytest
 
@@ -186,6 +188,88 @@ def test_unwrap_guarded_client_through_serialized_wrapper() -> None:
     assert unwrap_guarded_client(serialized) is base
     assert unwrap_guarded_client(guarded) is base
     assert unwrap_guarded_client(base) is base  # plain client unchanged
+
+
+def test_pool_warns_when_sharing_non_thread_safe_tools() -> None:
+    from kinetic_sdk.tool import Tool, ToolResult
+
+    class MutableTool(Tool):
+        name = "mutable"
+        description = "Mutates nothing here but is not declared thread-safe."
+        parameters: dict[str, Any] = {"type": "object"}
+
+        def execute(self, **params: Any) -> ToolResult:
+            return ToolResult(output="ok")
+
+    parent = Agent(
+        llm=MockLLMClient([text_response("ok")]),
+        tools=[MutableTool()],
+        permission_policy=PermissivePolicy(),
+    )
+    with pytest.warns(RuntimeWarning, match="thread_safe=False"):
+        results = SubagentPool(2).run_all(parent, [_spec("w")], SpawnBudget(50))
+    # The warning is non-fatal by default; the worker still completes.
+    assert results[0] is not None
+
+
+def test_pool_isolate_tools_rejects_non_shareable_tool() -> None:
+    from kinetic_sdk.tool import Tool, ToolResult
+
+    class MutableTool(Tool):
+        name = "mutable"
+        description = "Mutable state; neither thread_safe nor cloneable."
+        parameters: dict[str, Any] = {"type": "object"}
+
+        def execute(self, **params: Any) -> ToolResult:
+            return ToolResult(output="ok")
+
+    parent = Agent(
+        llm=MockLLMClient([text_response("ok")]),
+        tools=[MutableTool()],
+        permission_policy=PermissivePolicy(),
+    )
+    results = SubagentPool(2).run_all(
+        parent, [_spec("w")], SpawnBudget(50), isolate_tools=True
+    )
+    # Spawn raises SubagentError; the pool isolates it as a failed worker.
+    assert results == [None]
+
+
+def test_pool_shared_tool_gate_honors_strict_env(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from kinetic_sdk.tool import Tool, ToolResult
+
+    class MutableTool(Tool):
+        name = "mutable"
+        description = "Mutable state."
+        parameters: dict[str, Any] = {"type": "object"}
+
+        def execute(self, **params: Any) -> ToolResult:
+            return ToolResult(output="ok")
+
+    monkeypatch.setenv("KINETIC_ENFORCE_THREAD_SAFE", "error")
+    parent = Agent(
+        llm=MockLLMClient([text_response("ok")]),
+        tools=[MutableTool()],
+        permission_policy=PermissivePolicy(),
+    )
+    with pytest.raises(RuntimeError, match="thread_safe=False"):
+        SubagentPool(2).run_all(parent, [_spec("w")], SpawnBudget(50))
+
+
+def test_pool_shares_thread_safe_tools_without_warning() -> None:
+    from kinetic_sdk.testing import MockTool
+
+    parent = Agent(
+        llm=MockLLMClient([text_response("ok")]),
+        tools=[MockTool(name="safe", result="x")],
+        permission_policy=PermissivePolicy(),
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")  # any warning now fails the test
+        results = SubagentPool(2).run_all(parent, [_spec("w")], SpawnBudget(50))
+    assert results[0] is not None
 
 
 def test_map_reduce_runs_items_and_joins() -> None:

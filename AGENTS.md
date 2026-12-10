@@ -1397,3 +1397,55 @@ Fixes from a second external audit (PR #118..#121 + this pass). Highlights:
   closes with a toast. Esc / backdrop / ✕ close it.
 - Tests: `tests/test_server_settings.py` (settings masking/patch/session
   invalidation/auth/404) + a `/settings` assertion in the e2e `test_cli_serve.py`.
+
+## Subagent hardening: wall-clock timeout + async pools (2026-12 — DONE)
+
+Gap-closing pass on four subagent pain points. Decisions locked:
+
+- **Per-subagent wall-clock timeout (was the reserved `TIMED_OUT`).** Both
+  `run_subagent` and `run_async_subagent` accept `timeout` (seconds; `None` =
+  no deadline). On expiry the child is signalled via `Agent.cancel()` /
+  `AsyncAgent.cancel()`, `subagent_finished` is audited as `timed_out`, and a
+  new `SubagentTimeoutError(SubagentError)` raises (mapped by
+  `classify_subagent_error` to `SubagentStatus.TIMED_OUT`; `DelegateTool` /
+  `AsyncDelegateTool` surface it as a `ToolResult(error=...)` with
+  `metadata["delegation_status"]="timed_out"`). Constructor param `timeout` on
+  both delegate tools forwards to `run_*_subagent`.
+- **Recursion containment via thread/task-per-level (makes the depth-agnostic
+  design safe).** `run_subagent` ALWAYS runs the child on its OWN daemon thread
+  (`threading.Thread`, joined), and `run_async_subagent` ALWAYS runs it as its
+  OWN asyncio task (`asyncio.wait_for`, wrapping even with no deadline). A deep
+  delegate→delegate chain therefore never grows the interpreter stack / await
+  stack — it is capped by the shared `SpawnBudget`, not by Python's recursion
+  limit. An abandoned timed-out child is a daemon thread/task and never blocks
+  interpreter shutdown. GOTCHA: keep `max_iterations` low in runaway/recursion
+  tests or the ancestors' post-exhaustion retries blow up the LLM-call count.
+- **Async parallel pool/orchestrator/batch.** `subagent/async_pool.py`
+  (`AsyncSubagentPool.run_all`, `spawn_async_subagent_pool`,
+  `map_reduce_async_subagents`, plus `_AsyncSerializedLLMClient` —
+  asyncio.Lock wrapper used when `llm_factory is None` and concurrency > 1),
+  `subagent/async_orchestrator.py` (`AsyncSubagentOrchestrator` — same
+  constructor/`run` kwargs as the sync twin, events via `publish_async` so
+  coroutine subscribers are awaited, retry-on-failure), and
+  `subagent/async_batch_tool.py` (`AsyncDelegateBatchTool`, same `delegate_batch`
+  name). Async `timeout` is a HARD deadline (pending workers are truly
+  cancelled), unlike the sync pool which can only abandon threads.
+- **`_base_llm_override` on the async spawn.** `spawn_async_subagent` /
+  `run_async_subagent` gained the async twin of the sync override; async pools
+  hand each worker the lock-wrapped shared client through it.
+- **Shared-tool safety for concurrent workers (item 4).** `isolate_tools` is
+  now forwarded through `SubagentPool.run_all`, `spawn_subagent_pool`,
+  `map_reduce_subagents`, `SubagentOrchestrator.run`, `DelegateBatchTool` and
+  all async twins → `spawn_subagent`/`spawn_async_subagent` (async gained the
+  isolate logic it previously lacked). `pool.warn_shared_inherited_tools`
+  fires a RuntimeWarning when concurrency > 1 and a genuinely-shared inherited
+  tool is not `thread_safe` (gated by `KINETIC_ENFORCE_THREAD_SAFE`, error
+  raises); DelegateTool/AsyncDelegateTool/FileTool are excluded (always cloned
+  per worker) and `DelegateBatchTool`/`AsyncDelegateBatchTool` now declare
+  `thread_safe = True` (stateless after bind).
+- Tests: `tests/test_subagent_timeout.py` (timeout+audit, DelegateTool mapping,
+  deep-chain recursion), `tests/test_async_subagent_pool.py` (async timeout,
+  pool order/concurrency, spawn_pool/map_reduce, orchestrator routing/retry/
+  events-async/hard-deadline, batch tool e2e, async deep chain), plus
+  shared-tool-safety cases in `test_subagent_pool.py`. Architecture baseline
+  regenerated (additive only, no new cycles).
