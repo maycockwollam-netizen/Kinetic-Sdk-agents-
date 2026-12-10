@@ -481,6 +481,34 @@ behind alias `kinetic-classifier-v1` — never leak the real model name.
 - Test: `tests/test_llm_intelligent_routing.py` (19). Reader:
   `docs/llm_routing.md`.
 
+## LLM governance & cost management (PR #186, 2026-12)
+- `kinetic_sdk/llm/governance/` — independent GovernanceEngine (pre-auth +
+  post-reconcile) over PR #182-#185:
+  - `money.py`: Money = Decimal + currency (NO float), explicit rounding.
+  - `usage.py`: UsageRecord + UsageSource (REPORTED/ESTIMATED/PARTIAL/UNKNOWN);
+    absent field = None (never 0); total = reported else input+output; validate.
+  - `cost.py`: PricingInfo (per-1k Decimal, cached/reasoning, source/revision) +
+    CostCalculator (unknown pricing -> unknown_cost, never free; ESTIMATED never
+    is_actual).
+  - `ledger.py`: append-only idempotent per (request_id, attempt_id); corrections
+    as new entries; InMemory + JsonFile (atomic, schema version, fail-closed).
+  - `budget.py`: BudgetLimit scopes (global/project/session/task) cost+tokens+
+    requests; ATOMIC reservation (concurrent cannot bypass hard), release,
+    reconcile, record(retry), expiry; windows total/daily/weekly/monthly/custom.
+  - `quota.py`: windowed request/token + concurrent per key; logical request
+    counted once (retries don't double); specific reject reason.
+  - `policy.py`: PolicyEvaluator + Provider/ModelAllowlist, CostLimit,
+    Budget/Quota/Capability enforcement, Custom; hard-deny > soft-allow; fail-closed.
+  - `engine.py`: GovernanceEngine.authorize (policy + atomic budget reserve +
+    quota + cost estimate -> decision) and commit (normalize -> Decimal cost ->
+    budget settle once + record retries -> ledger -> quota -> events); release /
+    expire_stale; execute/execute_async (raise GovernanceDeniedError, no provider
+    call when denied). events.py: GovernanceEvent kinds + sinks + Observer/meters.
+- GOTCHA: Money.serialize() -> str(Decimal); compare via Decimal(); budget/quota
+  window "started_at" must use the injected clock (not time.monotonic) for
+  deterministic tests.
+- Test: `tests/test_llm_governance.py` (21). Reader: `docs/llm_governance.md`.
+
 ## MCP (Stage 4 — DONE)
 - `mcp/protocol.py` — JSON-RPC 2.0 message layer: `JsonRpcRequest`/
   `JsonRpcResponse`/`JsonRpcNotification` dataclasses, `encode` (one message

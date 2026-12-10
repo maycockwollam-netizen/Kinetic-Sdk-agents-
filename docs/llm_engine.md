@@ -208,7 +208,18 @@ Balanced / CapabilityFirst / LowestCost / LowestLatency / ReliabilityFirst /
 ExplicitModel (custom policies by subclassing `RoutingPolicy`). Reader +
 example: `docs/llm_routing.md`.
 
-## 10. Remaining enterprise roadmap (NOT this PR)
+## 10. Governance & Cost Management (PR #186)
+`kinetic_sdk/llm/governance/` adds pre-execution authorization + post-execution
+reconciliation: Decimal (fixed-point) cost, normalized usage records
+(REPORTED/ESTIMATED/PARTIAL/UNKNOWN), an idempotent immutable usage ledger,
+atomic budget reservations (hard/soft, windows, scopes), windowed quota,
+deterministic policy evaluation (allowlists, cost limit, budget/quota/capability
+enforcement, custom), audit events + metrics observer. `GovernanceEngine`
+composes it all; it never touches the Agent/Router/Reliability layers and never
+calls a provider before authorization. Reader + examples:
+`docs/llm_governance.md`.
+
+## 11. Remaining enterprise roadmap (NOT this PR)
 - Root-run cost/token/time budgets (the subagent `SpawnBudget` and `RunBudget`
   already exist; extending to the LLM layer).
 - OTel/metrics export; external tracing.
