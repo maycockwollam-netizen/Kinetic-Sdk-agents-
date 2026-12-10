@@ -53,6 +53,15 @@ from kinetic_sdk.llm.errors import (
     UnsupportedCapabilityError,
     to_llm_error,
 )
+from kinetic_sdk.llm.evaluation import (
+    Baseline,
+    EvaluationDataset,
+    EvaluationReport,
+    EvaluationRunner,
+    ExactMatchEvaluator,
+    StructuredOutputEvaluator,
+    compare,
+)
 from kinetic_sdk.llm.governance import (
     BudgetManager,
     GovernanceDecision,
@@ -64,6 +73,13 @@ from kinetic_sdk.llm.governance import (
     UsageRecord,
     UsageSource,
     normalize_usage,
+)
+from kinetic_sdk.llm.observability import (
+    InMemoryExporter,
+    JSONLExporter,
+    ObservabilityConfig,
+    ObservabilityContext,
+    ObservabilityManager,
 )
 from kinetic_sdk.llm.provider import (
     LiteLLMAdapter,
@@ -123,15 +139,27 @@ __all__ = [
     "AsyncLiteLLMClient",
     "AsyncResilientLLMClient",
     "AttemptInfo",
+    "Baseline",
     "BudgetManager",
+    "EvaluationDataset",
+    "EvaluationReport",
+    "EvaluationRunner",
+    "ExactMatchEvaluator",
     "GovernanceDecision",
     "GovernanceDeniedError",
     "GovernanceEngine",
     "GovernanceEvent",
+    "InMemoryExporter",
+    "JSONLExporter",
     "Money",
+    "ObservabilityConfig",
+    "ObservabilityContext",
+    "ObservabilityManager",
     "PolicyEvaluator",
+    "StructuredOutputEvaluator",
     "UsageRecord",
     "UsageSource",
+    "compare",
     "normalize_usage",
     "AuthenticationError",
     "CapabilityRegistry",

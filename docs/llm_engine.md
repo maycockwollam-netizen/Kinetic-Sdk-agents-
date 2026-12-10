@@ -219,7 +219,18 @@ composes it all; it never touches the Agent/Router/Reliability layers and never
 calls a provider before authorization. Reader + examples:
 `docs/llm_governance.md`.
 
-## 11. Remaining enterprise roadmap (NOT this PR)
+## 11. Observability & Evaluation (PR #187)
+`kinetic_sdk/llm/observability/` + `kinetic_sdk/llm/evaluation/` complete the
+engine: contextvars-based context propagation, structured events, tracing spans
+(sampling, bounded), metrics (counters/gauges/histograms w/ reservoir
+percentiles), non-blocking exporters (InMemory/JSONL/Custom), error diagnostics
+(PR #182 taxonomy); and offline evaluation (datasets, built-in deterministic
+evaluators, sync/async runner, scoring, reports, baselines, regression
+detection that never changes routing). Readers:
+`docs/llm_observability.md`, `docs/llm_evaluation.md`; runnable example
+`examples/observability_evaluation.py`.
+
+## 12. Remaining enterprise roadmap (NOT this PR)
 - Root-run cost/token/time budgets (the subagent `SpawnBudget` and `RunBudget`
   already exist; extending to the LLM layer).
 - OTel/metrics export; external tracing.

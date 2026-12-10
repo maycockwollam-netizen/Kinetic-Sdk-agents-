@@ -509,6 +509,32 @@ behind alias `kinetic-classifier-v1` — never leak the real model name.
   deterministic tests.
 - Test: `tests/test_llm_governance.py` (21). Reader: `docs/llm_governance.md`.
 
+## LLM observability & evaluation (PR #187, 2026-12)
+- `kinetic_sdk/llm/observability/`: ObservabilityContext (contextvars per-task
+  isolation; logical request vs attempt_id; correlation_id preserved),
+  ObservabilityEvent (schema v1; safe_attributes drops prompt/creds + redacts),
+  SpanTracer/Span (parent-child, status, sampling: Always/Never/Probabilistic
+  (trace-id deterministic)/ErrorAware/SlowRequest), MetricRegistry
+  (Counter/Gauge/Histogram bounded reservoir, percentiles are approximation,
+  cardinality bound), exporters (InMemory/JSONL/Custom, bounded non-blocking
+  queue, drop-on-full + drop count, flush/shutdown), ErrorDiagnostics (PR#182
+  taxonomy, safe summary), ObservabilityManager (context mgr, emit,
+  start/end_span, metrics_snapshot, instrument(LLMClient) -> TracingLLMClient,
+  record_routing/record_governance). No OTel/Prometheus in this PR.
+- `kinetic_sdk/llm/evaluation/`: EvaluationDataset (validated/versioned/JSON+
+  JSONL), Evaluator ABC + builtin (Exact/Contains/Structured/ToolCall/Capability/
+  Length/Latency/Cost/Reliability; missing data -> FAIL with reason, never pass),
+  EvaluationRunner (sync evaluate/evaluate_dataset/evaluate_async; concurrency;
+  isolate evaluator failures preserving batch), scorers (per_evaluator/pass_rate/
+  weighted only-with-weights), EvaluationReport (to_json/to_markdown), Baseline +
+  store (InMemory/JsonFile; explicit replace=True promotion, no auto), compare()
+  -> RegressionReport (PASS/REGRESSED/NOT_EVALUATED; missing metric != zero;
+  version mismatch -> NOT_EVALUATED warning; delta-vs-threshold noise guard;
+  never changes routing).
+- Re-exports in kinetic_sdk.llm. Readers: docs/llm_observability.md +
+  docs/llm_evaluation.md; example examples/observability_evaluation.py (fake
+  client). Tests: tests/test_llm_observability.py + tests/test_llm_evaluation.py (28).
+
 ## MCP (Stage 4 — DONE)
 - `mcp/protocol.py` — JSON-RPC 2.0 message layer: `JsonRpcRequest`/
   `JsonRpcResponse`/`JsonRpcNotification` dataclasses, `encode` (one message

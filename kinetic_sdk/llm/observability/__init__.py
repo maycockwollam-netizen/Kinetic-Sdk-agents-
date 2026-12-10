@@ -1,0 +1,135 @@
+"""Observability for the LLM Engine (PR #187).
+
+Context-propagation, structured events, tracing spans, metrics and exporters —
+all dependency-free (OpenTelemetry/Prometheus optional, out of scope). Compose
+with the #182-#186 layers by correlating on :class:`ObservabilityContext` ids;
+telemetry failures never break LLM execution.
+"""
+
+from kinetic_sdk.llm.observability.config import ObservabilityConfig
+from kinetic_sdk.llm.observability.context import (
+    ObservabilityContext,
+    current_context,
+    open_context,
+)
+from kinetic_sdk.llm.observability.diagnostics import ErrorDiagnostics
+from kinetic_sdk.llm.observability.events import (
+    BUDGET_RECONCILED,
+    BUDGET_RESERVED,
+    CIRCUIT_CLOSED,
+    CIRCUIT_HALF_OPEN,
+    CIRCUIT_OPENED,
+    COST_RECONCILED,
+    FALLBACK_COMPLETED,
+    FALLBACK_STARTED,
+    GOVERNANCE_AUTHORIZED,
+    GOVERNANCE_REJECTED,
+    MODEL_SELECTED,
+    PROVIDER_ERROR,
+    PROVIDER_REQUEST_STARTED,
+    PROVIDER_RESPONSE_RECEIVED,
+    PROVIDER_STREAM_COMPLETED,
+    PROVIDER_STREAM_INTERRUPTED,
+    PROVIDER_STREAM_STARTED,
+    REQUEST_CANCELLED,
+    REQUEST_COMPLETED,
+    REQUEST_FAILED,
+    REQUEST_STARTED,
+    RETRY_COMPLETED,
+    RETRY_FAILED,
+    RETRY_STARTED,
+    ROUTING_COMPLETED,
+    ROUTING_REJECTED,
+    ROUTING_STARTED,
+    TIMEOUT_OCCURRED,
+    USAGE_RECORDED,
+    EventSink,
+    ObservabilityEvent,
+    safe_attributes,
+)
+from kinetic_sdk.llm.observability.exporters import (
+    CustomExporter,
+    Exporter,
+    InMemoryExporter,
+    JSONLExporter,
+)
+from kinetic_sdk.llm.observability.manager import ObservabilityManager
+from kinetic_sdk.llm.observability.metrics import (
+    Counter,
+    Gauge,
+    Histogram,
+    MetricRegistry,
+)
+from kinetic_sdk.llm.observability.sampling import (
+    AlwaysSampler,
+    ErrorAwareSampler,
+    NeverSampler,
+    ProbabilisticSampler,
+    Sampler,
+    SlowRequestSampler,
+)
+from kinetic_sdk.llm.observability.tracing import (
+    Span,
+    SpanEvent,
+    SpanKind,
+    SpanTracer,
+)
+
+__all__ = [
+    "AlwaysSampler",
+    "BUDGET_RECONCILED",
+    "BUDGET_RESERVED",
+    "CIRCUIT_CLOSED",
+    "CIRCUIT_HALF_OPEN",
+    "CIRCUIT_OPENED",
+    "COST_RECONCILED",
+    "Counter",
+    "CustomExporter",
+    "ErrorAwareSampler",
+    "ErrorDiagnostics",
+    "EventSink",
+    "Exporter",
+    "FALLBACK_COMPLETED",
+    "FALLBACK_STARTED",
+    "GOVERNANCE_AUTHORIZED",
+    "GOVERNANCE_REJECTED",
+    "Gauge",
+    "Histogram",
+    "InMemoryExporter",
+    "JSONLExporter",
+    "MetricRegistry",
+    "MODEL_SELECTED",
+    "NeverSampler",
+    "ObservabilityConfig",
+    "ObservabilityContext",
+    "ObservabilityEvent",
+    "ObservabilityManager",
+    "PROVIDER_ERROR",
+    "PROVIDER_REQUEST_STARTED",
+    "PROVIDER_RESPONSE_RECEIVED",
+    "PROVIDER_STREAM_COMPLETED",
+    "PROVIDER_STREAM_INTERRUPTED",
+    "PROVIDER_STREAM_STARTED",
+    "ProbabilisticSampler",
+    "REQUEST_CANCELLED",
+    "REQUEST_COMPLETED",
+    "REQUEST_FAILED",
+    "REQUEST_STARTED",
+    "RETRY_COMPLETED",
+    "RETRY_FAILED",
+    "RETRY_STARTED",
+    "ROUTING_COMPLETED",
+    "ROUTING_REJECTED",
+    "ROUTING_STARTED",
+    "Sampler",
+    "SlowRequestSampler",
+    "Span",
+    "SpanEvent",
+    "SpanKind",
+    "SpanTracer",
+    "TIMEOUT_OCCURRED",
+    "USAGE_RECORDED",
+    "current_context",
+    "open_context",
+    "safe_attributes",
+]
