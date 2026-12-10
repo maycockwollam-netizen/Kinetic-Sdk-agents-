@@ -414,6 +414,26 @@ behind alias `kinetic-classifier-v1` — never leak the real model name.
   results. Full suite: 1875 passed (pre-existing `test_slash_trace_after_run`
   still needs the optional `textual` dep and is unrelated).
 
+## LLM reliability & resilience (PR #183, 2026-12)
+- `llm/resilience.py` — opt-in orchestration wrappers `ResilientLLMClient` /
+  `AsyncResilientLLMClient` over ANY `LLMClient`/`AsyncLLMClient`. Adds, in one
+  integrated path: retry (backoff+jitter, max attempts, retry budget,
+  Retry-After via `__cause__` chain), timeout/deadline (async genuinely cancels
+  via `asyncio.wait_for`; sync relies on inner timeout by platform limit),
+  circuit breaker (per provider+model, non-recoverable never trips),
+  bounded concurrency (sync Condition-limiter + async limiter; no permit leak),
+  capability-checked fallback (dedup by key, never self-fallback),
+  provider health tracking, and `AttemptInfo` observability (OTel seam).
+  Reuses PR #182 `errors`/`capabilities` + `retry_policy.RetryBackoff`.
+- Double-retry rule: when wrapping a self-retrying `LiteLLMClient`, build the
+  inner with `max_retries=0` (orchestration retries HERE only).
+- Streaming: fallback only BEFORE the first event; mid-stream failure ->
+  `StreamInterruptedError` (no replay). Cancellation aclose()s the provider stream.
+- Tests: `tests/test_llm_resilience.py` + `tests/test_llm_resilient_client.py`
+  (deterministic fault injection, no network). Full suite 1915 passed (+62);
+  1 pre-existing `test_slash_trace_after_run` (TUI `textual`) fail. Reader:
+  `docs/llm_resilience.md`.
+
 ## MCP (Stage 4 — DONE)
 - `mcp/protocol.py` — JSON-RPC 2.0 message layer: `JsonRpcRequest`/
   `JsonRpcResponse`/`JsonRpcNotification` dataclasses, `encode` (one message

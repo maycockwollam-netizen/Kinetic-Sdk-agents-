@@ -178,10 +178,21 @@ optional, lazily-imported dependency.
   optional `textual` TUI dep, unrelated).
 - ruff + mypy clean on `kinetic_sdk/llm`.
 
-## 7. Remaining enterprise roadmap (NOT this PR)
+## 7. Reliability & resilience layer (PR #183)
+`kinetic_sdk/llm/resilience.py` adds an opt-in orchestration wrapper
+(`ResilientLLMClient` / `AsyncResilientLLMClient`) with retry (backoff+jitter+
+Retry-After+budget), timeout/deadline, circuit breaker (per provider+model),
+bounded concurrency, capability-checked fallback and provider health tracking
+— all reusing the PR #182 taxonomy/capabilities. See `docs/llm_resilience.md`
+for the full Reader. It does NOT change the base `LiteLLMClient`/agent loop;
+backward compatible.
+
+## 8. Remaining enterprise roadmap (NOT this PR)
 - Root-run cost/token/time budgets (the subagent `SpawnBudget` and `RunBudget`
   already exist; extending to the LLM layer).
 - OTel/metrics export; external tracing.
 - Provider-native adapters beyond LiteLLM (the `LLMClient` ABC is the seam).
 - Dynamic streaming of partial tool arguments.
 - Authoritative, app-owned capability data via `CapabilityRegistry`.
+- Distributed health store (the `ProviderHealthTracker` interface is the seam).
+- Force-killing in-flight SYNC calls (platform limitation; async can cancel).
