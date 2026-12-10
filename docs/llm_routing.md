@@ -118,6 +118,13 @@ decision = router.route(RequestAnalyzer.from_spec({"tool_calling": True, "stream
 # decision.selected_provider/model, candidate_count, rejected, scores, reason
 ```
 
+## Hardening (PR #188)
+- `latency/cost/reliability` preferences are now OPERATIONAL via
+  `preference_weights` (a "low" latency preference boosts the latency
+  dimension); required input/output modalities are HARD-filters (UNKNOWN fails
+  closed); `tool_calling=False` etc. are now EXPLICITLY FORBIDDEN (filtered
+  out, never rewarded); `"medium"` preference is accepted by validation.
+
 ## Known limitations
 - Not ML ranking; heuristic capability fallback for unknown models (see PR #182
   `model_capabilities`); no per-tenant policy; no distributed metrics; no cost

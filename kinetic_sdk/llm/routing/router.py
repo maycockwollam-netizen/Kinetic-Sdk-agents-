@@ -33,7 +33,11 @@ from kinetic_sdk.llm.routing.policy import (
     RoutingPolicy,
 )
 from kinetic_sdk.llm.routing.requirements import RequestAnalyzer, RouterRequest
-from kinetic_sdk.llm.routing.scoring import score_candidates
+from kinetic_sdk.llm.routing.scoring import (
+    DEFAULT_WEIGHTS,
+    preference_weights,
+    score_candidates,
+)
 
 #: client_factory(provider_id, model) -> a conversation LLMClient for that target.
 ClientFactory = Callable[[str, str], LLMClient]
@@ -136,7 +140,11 @@ class IntelligentRouter:
         if not qualified:
             return base("empty candidate set after filtering", "no qualified candidates")
 
-        breakdowns = score_candidates(qualified, request, weights=self.scoring_weights)
+        weights_base = dict(DEFAULT_WEIGHTS)
+        if self.scoring_weights:
+            weights_base.update(self.scoring_weights)
+        breakdowns = score_candidates(qualified, request,
+                                      weights=preference_weights(request, base=weights_base))
         try:
             selection = self.policy.select(qualified, request, breakdowns)
         except NoSuitableModelError as exc:

@@ -75,6 +75,15 @@ offloaded to a daemon worker. NOT BENCHMARKED on realistic hardware in this PR.
 - `MetricRegistry` + arbitrary metric names (bounded).
 - `manager.instrument` around any `LLMClient`/provider adapter.
 
+## Hardening (PR #188)
+- Async instrumentation: `instrument_async(AsyncLLMClient)` (await preserved;
+  cancellation -> `REQUEST_CANCELLED`), and METRICS-ONLY mode still instruments.
+- Event integrity: `RESERVED_KEYS` (event/request_id/trace_id/...) cannot be
+  overridden by metadata; `safe_attributes` drops them.
+- Exporters: `InMemoryExporter(max_events=...)` is bounded (oldest dropped +
+  counter); `_QueuedExporter` flush waits on a `_pending` counter (no dequeue/
+  in-flight race); Resilience `AttemptObserver` failures are isolated.
+
 ## Limitations
 - Percentiles are reservoir approximations (not exact).
 - OpenTelemetry adapter not shipped (interface + optional io intended for a

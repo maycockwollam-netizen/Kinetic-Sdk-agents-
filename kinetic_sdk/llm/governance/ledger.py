@@ -88,6 +88,18 @@ class UsageLedger(ABC):
     def entries(self) -> list[UsageLedgerEntry]:
         ...
 
+    def contains(self, request_id: str, attempt_id: str | None) -> bool:
+        """Whether this (logical request, attempt) already has a settling entry.
+
+        The engine uses this for idempotency BEFORE any budget/quota accounting,
+        so a concurrent duplicate completion can never double-record cost.
+        """
+        return self.get_by_attempt(request_id, attempt_id) is not None
+
+    def get_by_attempt(self, request_id: str, attempt_id: str | None) -> "UsageLedgerEntry | None":
+        """Return the settling entry for a (request, attempt), or ``None``."""
+        return None
+
     @abstractmethod
     def close(self) -> None:
         ...
@@ -116,6 +128,10 @@ class InMemoryUsageLedger(UsageLedger):
     def get(self, event_id: str) -> UsageLedgerEntry | None:
         with self._lock:
             return self._by_event.get(event_id)
+
+    def get_by_attempt(self, request_id: str, attempt_id: str | None) -> UsageLedgerEntry | None:
+        with self._lock:
+            return self._by_attempt.get((request_id, attempt_id or ""))
 
     def entries(self) -> list[UsageLedgerEntry]:
         with self._lock:
@@ -178,6 +194,10 @@ class JsonFileUsageLedger(UsageLedger):
     def get(self, event_id: str) -> UsageLedgerEntry | None:
         with self._lock:
             return self._by_event.get(event_id)
+
+    def get_by_attempt(self, request_id: str, attempt_id: str | None) -> UsageLedgerEntry | None:
+        with self._lock:
+            return self._by_attempt.get((request_id, attempt_id or ""))
 
     def entries(self) -> list[UsageLedgerEntry]:
         with self._lock:

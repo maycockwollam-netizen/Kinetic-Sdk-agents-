@@ -52,7 +52,10 @@ class _QueuedExporter(Exporter):
         self._dropped = 0
         self._lock = threading.Lock()
         self._cond = threading.Condition(self._lock)
-        self._inflight = 0
+        #: Events accepted but not yet fully written; incremented atomically on
+        #: ``accept`` and decremented after processing, so ``flush`` has NO race
+        #: between dequeue and the worker's busy phase.
+        self._pending = 0
         self._closed = False
         self._thread = threading.Thread(target=self._run, daemon=True, name="kinetic-obs")
         self._thread.start()
@@ -60,10 +63,16 @@ class _QueuedExporter(Exporter):
     def accept(self, event: ObservabilityEvent) -> None:
         if self._closed:
             return
+        with self._cond:
+            if self._q.full():
+                self._dropped += 1
+                return
+            self._pending += 1
         try:
             self._q.put_nowait(event)
-        except Full:
-            with self._lock:
+        except Full:  # pragma: no cover - guarded above
+            with self._cond:
+                self._pending -= 1
                 self._dropped += 1
 
     def _run(self) -> None:
@@ -72,8 +81,6 @@ class _QueuedExporter(Exporter):
             if item is _STOP:
                 self._q.task_done()
                 break
-            with self._cond:
-                self._inflight += 1
             try:
                 self._handle(item)
             except Exception:  # noqa: BLE001 - exporter must not break anything
@@ -81,14 +88,14 @@ class _QueuedExporter(Exporter):
                     self._dropped += 1
             finally:
                 with self._cond:
-                    self._inflight -= 1
+                    self._pending -= 1
                     self._cond.notify_all()
                 self._q.task_done()
 
     def flush(self, timeout: float = 5.0) -> None:
         deadline = time.monotonic() + timeout
         with self._cond:
-            while not self._q.empty() or self._inflight > 0:
+            while self._pending > 0:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     return
@@ -115,10 +122,17 @@ class _QueuedExporter(Exporter):
 
 
 class InMemoryExporter(Exporter):
-    """Collect events in-process (tests / local dev / diagnostics)."""
+    """Collect events in-process (tests / local dev / diagnostics).
 
-    def __init__(self) -> None:
+    ``max_events`` bounds retention: when exceeded, the OLDEST events are
+    dropped (counted via :attr:`dropped`) so memory stays bounded by default
+    (unbounded when ``max_events`` is ``None``).
+    """
+
+    def __init__(self, max_events: int | None = None) -> None:
         self._events: list[ObservabilityEvent] = []
+        self._max = max_events
+        self._dropped_internal = 0
         self._lock = threading.Lock()
         self._closed = False
 
@@ -126,6 +140,9 @@ class InMemoryExporter(Exporter):
         if self._closed:
             return
         with self._lock:
+            if self._max is not None and len(self._events) >= self._max:
+                self._events.pop(0)
+                self._dropped_internal += 1
             self._events.append(event)
 
     def flush(self, timeout: float = 5.0) -> None:
@@ -133,6 +150,11 @@ class InMemoryExporter(Exporter):
 
     def shutdown(self) -> None:
         self._closed = True
+
+    @property
+    def dropped(self) -> int:
+        with self._lock:
+            return self._dropped_internal
 
     def events(self) -> list[ObservabilityEvent]:
         with self._lock:

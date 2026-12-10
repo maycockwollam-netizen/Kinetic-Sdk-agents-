@@ -165,14 +165,21 @@ class BudgetManager:
         with self._lock:
             if limit.scope in self._limits and not replace:
                 raise BudgetError(f"budget limit for {limit.scope!r} already set (replace=True to override)")
+            existing = self._state.get(limit.scope)
+            if existing is not None:
+                # Authoritative runtime state must reflect the NEW limit, not a
+                # stale config. Existing reservations/consumption are KEPT and
+                # now enforced against the new limit (lowering below reserved
+                # simply makes future reserves fail — never silently delete).
+                existing.limit = limit
+            else:
+                self._state[limit.scope] = _BudgetState(
+                    limit=limit,
+                    consumed_cost=Money(Decimal(0), limit.currency),
+                    reserved_cost=Money(Decimal(0), limit.currency),
+                    window_started_at=self._now(),
+                )
             self._limits[limit.scope] = limit
-            self._state.setdefault(
-                limit.scope,
-                _BudgetState(limit=limit,
-                             consumed_cost=Money(Decimal(0), limit.currency),
-                             reserved_cost=Money(Decimal(0), limit.currency),
-                             window_started_at=self._now()),
-            )
 
     def _state_for(self, scope: str) -> _BudgetState:
         state = self._state.get(scope)
@@ -246,6 +253,7 @@ class BudgetManager:
             state.reserved_in += est_in
             state.reserved_out += est_out
             state.reserved_total += est_total
+            state.reserved_requests += 1
             state.reservations[reservation.reservation_id] = reservation
             return BudgetDecision(True, scope, "", reservation,
                                   utilization=self._util(limit, eff_cost),
@@ -301,6 +309,7 @@ class BudgetManager:
             state.reserved_in -= reservation.reserved_in
             state.reserved_out -= reservation.reserved_out
             state.reserved_total -= reservation.reserved_total
+            state.reserved_requests = max(0, state.reserved_requests - 1)
             state.reservations.pop(reservation.reservation_id, None)
 
     def reconcile(self, reservation: Reservation, actual: UsageRecord, actual_cost: Money | None) -> None:
@@ -313,6 +322,7 @@ class BudgetManager:
             state.reserved_in -= reservation.reserved_in
             state.reserved_out -= reservation.reserved_out
             state.reserved_total -= reservation.reserved_total
+            state.reserved_requests = max(0, state.reserved_requests - 1)
             state.reservations.pop(reservation.reservation_id, None)
 
             a_in, a_out = _estimate_tokens(actual)
@@ -339,6 +349,7 @@ class BudgetManager:
                     state.reserved_in -= r.reserved_in
                     state.reserved_out -= r.reserved_out
                     state.reserved_total -= r.reserved_total
+                    state.reserved_requests = max(0, state.reserved_requests - 1)
                     state.reservations.pop(r.reservation_id, None)
                     expired += 1
             return expired

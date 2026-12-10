@@ -24,7 +24,7 @@ from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 from typing import Any, Mapping
 
-from kinetic_sdk.llm.governance.money import DEFAULT_QUANTUM, Money, _coerce
+from kinetic_sdk.llm.governance.money import DEFAULT_QUANTUM, Money
 from kinetic_sdk.llm.governance.usage import UsageRecord, UsageSource
 
 
@@ -33,8 +33,21 @@ class PricingError(ValueError):
 
 
 def _non_negative_decimal(value: Any, name: str) -> Decimal:
+    """Coerce a price to a finite non-negative Decimal.
+
+    Pricing metadata legitimately arrives as a ``float`` (PR #184 stores
+    ``ModelInfo.pricing`` as ``dict[str, float]``); binary-float noise is
+    cleaned by routing it through ``str()`` BEFORE ``Decimal`` (never scaled
+    or summed at float precision). Booleans are rejected; NaN/Infinity are
+    rejected.
+    """
     try:
-        d = _coerce(value)  # type: ignore[arg-type]
+        if isinstance(value, bool):
+            raise InvalidOperation("bool is not a price")
+        if isinstance(value, float):
+            d = Decimal(str(value))
+        else:
+            d = Decimal(value)  # type: ignore[arg-type]  # int/str/Decimal
     except (TypeError, InvalidOperation) as exc:
         raise PricingError(f"{name} is not a valid price: {value!r}") from exc
     if not d.is_finite() or d < 0:

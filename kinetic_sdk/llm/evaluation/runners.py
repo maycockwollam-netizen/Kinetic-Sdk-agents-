@@ -28,6 +28,7 @@ class EvaluationRunner:
         self._versions = {e.id: e.version for e in self.evaluators}
         self.concurrency = concurrency
         self.timeout_ms = evaluator_timeout_ms
+        self._current_missing = 0
 
     # --- evaluation over instances ----------------------------------------
 
@@ -43,10 +44,17 @@ class EvaluationRunner:
                          responses: Mapping[str, str | EvalInstance], *, weights=None,
                          model=None, provider=None, routing_policy=None,
                          sdk_version=None) -> EvaluationReport:
-        instances = [self._to_instance(case, responses.get(case.case_id)) for case in dataset]
-        # deterministic: drop cases with no response (missing -> failed evaluators).
+        present = []
+        missing = 0
+        for case in dataset:
+            resp = responses.get(case.case_id)
+            if resp is None:
+                missing += 1  # missing responses are NOT silently empty/evaluated
+                continue
+            present.append(self._to_instance(case, resp))
+        self._current_missing = missing
         return self.evaluate(
-            instances, weights=weights, model=model, provider=provider,
+            present, weights=weights, model=model, provider=provider,
             routing_policy=routing_policy, sdk_version=sdk_version,
             dataset_name=dataset.name, dataset_version=dataset.version,
         )
@@ -109,14 +117,22 @@ class EvaluationRunner:
     def _report(self, instances, results, **kw) -> EvaluationReport:
         latencies = [i.latency_ms for i in instances]
         actual = [((i.cost or {}).get("actual_cost")) for i in instances]
+        currencies = [((i.cost or {}).get("currency")) for i in instances]
         retries = sum(i.retries for i in instances)
-        return build_report(
+        report = build_report(
             run_id=uuid.uuid4().hex,
             evaluator_versions=self._versions,
             results=results,
-            requested_evaluators=list(self._versions),
+            requested_evaluators=[] if not self.evaluators else list(self._versions),
             latencies=latencies,
             actual_costs=actual,
+            actual_cost_currencies=currencies,
             retries_total=retries,
+            missing_responses=self._current_missing,
             **kw,
         )
+        if report.total == 0:
+            # No results -> NOT a pass (never report a vacuous PASS).
+            report.pass_rate = 0.0
+            report.overall_score = None
+        return report

@@ -535,6 +535,34 @@ behind alias `kinetic-classifier-v1` — never leak the real model name.
   docs/llm_evaluation.md; example examples/observability_evaluation.py (fake
   client). Tests: tests/test_llm_observability.py + tests/test_llm_evaluation.py (28).
 
+## LLM engine hardening (PR #188, 2026-12) — correctness remediation
+Goal: fix reproduced correctness/accounting/concurrency/lifecycle bugs on the
+MERGED #182-#187 (never re-fixed snapshot-only findings). FIXED + regression:
+- Governance: PricingInfo accepts float prices (#184 stores floats, str()-
+  sanitizes); BudgetManager.replace=True updates the RUNTIME limit (not stale
+  config); atomic request quota (reserved_requests counted across reserve/
+  release/reconcile/expire); policy-evaluator exception rolls back reservations+
+  quota grants (and re-raises, no dangling state); execute() reconciles the
+  result's ACTUAL usage (never invents UNKNOWN→actual); commit idempotency is
+  checked BEFORE budget accounting (ledger.contains/get_by_attempt) so a
+  concurrent duplicate completion can't double-record; approval lifecycle
+  bounded via expire_stale (prunes _approvals/_post + frees reservations).
+- Observability: async instrumentation (instrument_async / _TracingAsyncLLMClient
+  preserving await/cancel); metrics-only mode still instruments; reserved event
+  keys (via RESERVED_KEYS) can't be overwritten by metadata; InMemoryExporter
+  bounded (max_events, dropped counter); _QueuedExporter flush uses a `_pending`
+  counter (no dequeue/inflight race); Resilience AttemptObserver calls isolated
+  via _safe_notify (observer failure never fails the provider / retries /
+  circuit state).
+- Evaluation: structured-output required_keys require an OBJECT (empty array
+  can't pass); runner counts MISSING responses (never empty-string-pass) and
+  never reports a vacuous PASS (total==0 -> pass_rate 0.0); regression returns
+  NOT_EVALUATED when no comparable metrics; CostEvaluator + cost report are
+  currency-aware (mixed currencies -> flagged, never summed).
+- Routing: latency/cost/reliability preferences operational (preference_weights
+  overlay); modality required-filter + forbidden=False semantics (explicit
+  forbidden -> filtered out, not rewarded); "medium" preference accepted.
+
 ## MCP (Stage 4 — DONE)
 - `mcp/protocol.py` — JSON-RPC 2.0 message layer: `JsonRpcRequest`/
   `JsonRpcResponse`/`JsonRpcNotification` dataclasses, `encode` (one message

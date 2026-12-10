@@ -57,6 +57,12 @@ _SENSITIVE_KEYS = {
     "token", "credential", "authorization", "authorization_header", "req_body",
 }
 
+#: Core event-identity fields that caller METADATA must never override.
+RESERVED_KEYS = frozenset({
+    "event", "request_id", "trace_id", "span_id", "parent_span_id",
+    "timestamp", "duration_ms", "status", "schema_version",
+})
+
 EVENT_SCHEMA_VERSION = 1
 
 
@@ -105,8 +111,8 @@ def safe_attributes(attrs: Mapping[str, Any]) -> dict[str, Any]:
     """
     out: dict[str, Any] = {}
     for key, value in attrs.items():
-        if key.lower() in _SENSITIVE_KEYS:
-            continue
+        if key.lower() in _SENSITIVE_KEYS or key in RESERVED_KEYS:
+            continue  # sensitive values AND core-identity fields are untouchable
         out[key] = _leaf(value)
     return out
 
@@ -125,7 +131,7 @@ def _leaf(value: Any) -> Any:
     if isinstance(value, Mapping):
         return {
             k: _leaf(v) for k, v in value.items()
-            if str(k).lower() not in _SENSITIVE_KEYS
+            if str(k).lower() not in _SENSITIVE_KEYS and k not in RESERVED_KEYS
         }
     if isinstance(value, (list, tuple)):
         return [_leaf(v) for v in value][:64]  # bound list size

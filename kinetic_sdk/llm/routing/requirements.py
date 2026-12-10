@@ -24,6 +24,7 @@ class RouterRequestError(ValueError):
 
 _NON_NEG_INT = ("min_context_window", "max_output_tokens")
 _PREFERENCES = ("low", "medium", "high", "any")
+_LEVELS = ("low", "medium", "high")
 
 
 @dataclass(frozen=True)
@@ -32,6 +33,9 @@ class RouterRequest:
 
     required_capabilities: frozenset[str] = frozenset()
     preferred_capabilities: frozenset[str] = frozenset()
+    #: Capabilities explicitly FORBIDDEN — a model that declares one is filtered
+    #: out (distinct from unset / preferred, which never reward a capability).
+    forbidden_capabilities: frozenset[str] = frozenset()
     input_modalities: frozenset[str] = frozenset()
     output_modalities: frozenset[str] = frozenset()
     min_context_window: int | None = None
@@ -71,13 +75,18 @@ class RequestAnalyzer:
 
         required = set(spec.get("required_capabilities", ()))
         preferred = set(spec.get("preferred_capabilities", ()))
+        forbidden = set(spec.get("forbidden_capabilities", ())) if spec.get("forbidden_capabilities") is not None else set()
         for boolean_cap in ("tool_calling", "structured_output", "streaming", "vision", "reasoning"):
-            if spec.get(boolean_cap) is True:
+            value = spec.get(boolean_cap)
+            if value is True:
                 required.add(boolean_cap)
-            elif spec.get(boolean_cap) is False:
-                preferred.add(boolean_cap)
+            elif value is False:
+                # Explicitly forbidden — distinctly NOT "preferred". A model
+                # declaring this capability is filtered out, never rewarded.
+                forbidden.add(boolean_cap)
         required -= {"any"}
         preferred -= required  # preferred must not duplicate required
+        forbidden -= required  # forbidden must not conflict with required
 
         min_ctx = spec.get("min_context_window")
         max_out = spec.get("max_output_tokens")
@@ -90,15 +99,18 @@ class RequestAnalyzer:
             value = spec.get(name)
             if value is None or value == "any":
                 return None
-            if value not in (_PREFERENCES[0], _PREFERENCES[2]):
+            if value not in _PREFERENCES:  # low | medium | high | any
                 raise RouterRequestError(
                     f"{name} must be one of {_PREFERENCES}, got {value!r}"
                 )
+            if value == "any":
+                return None
             return value
 
         return RouterRequest(
             required_capabilities=frozenset(required),
             preferred_capabilities=frozenset(preferred),
+            forbidden_capabilities=frozenset(forbidden),
             input_modalities=frozenset(spec.get("input_modalities", ())),
             output_modalities=frozenset(spec.get("output_modalities", ())),
             min_context_window=min_ctx,

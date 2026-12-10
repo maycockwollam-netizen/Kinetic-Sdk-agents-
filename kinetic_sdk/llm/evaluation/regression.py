@@ -128,6 +128,12 @@ def compare(
         report.deltas.append(MetricDelta(metric, b, c, delta, threshold, severity, direction, status))
         if regressed:
             report.status = RegressionStatus.REGRESSED
+
+    comparable = [d for d in report.deltas if d.status in ("PASS", "REGRESSED")]
+    if not comparable and report.status is RegressionStatus.PASS:
+        # No comparison actually happened (all metrics MISSING) -> never PASS.
+        report.status = RegressionStatus.NOT_EVALUATED
+        report.warnings.append("no comparable metrics between baseline and current; not evaluated")
     return report
 
 

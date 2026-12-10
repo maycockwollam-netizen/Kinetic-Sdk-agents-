@@ -116,6 +116,23 @@ envs = PolicyEvaluator([CustomGovernancePolicy(lambda ctx: None if ctx.model != 
 6. Custom policy: see above.
 7. Reconciliation: `engine.commit(request_id, usage=..., execution_status=...)`.
 
+## Hardening (PR #188)
+- `PricingInfo.from_model_info` accepts float prices (PR #184 stores floats);
+  they are cleaned via `str()` before `Decimal` (no binary-float noise).
+- `BudgetManager.set_limit(replace=True)` updates the authoritative RUNTIME
+  limit (existing reservations/consumption kept and enforced against the new
+  limit; never silently deleted).
+- Request-quota is reserved atomically (`reserved_requests` counted across
+  reserve/release/reconcile/expire) — `max_requests` cannot be exceeded by
+  concurrent/sequential uncommitted reservations.
+- A policy-evaluator exception rolls back every budget reservation + concurrent
+  grant before re-raising (no dangling state, original exception preserved).
+- `execute()` reconciles the result's `usage` (LLMResponse) as ACTUAL; when the
+  result carries none, usage stays UNKNOWN (never invented).
+- `commit` idempotency is checked BEFORE any budget/quota accounting
+  (`ledger.get_by_attempt`), so concurrent duplicate completion cannot
+  double-record; `expire_stale` prunes the approval lifecycle (bounded memory).
+
 ## Not implemented (out of scope / explicit)
 SQLite storage (in-memory/JSON enough for now), distributed ledger/rate-limiter/
 budget coordination, payment/invoicing/billing portal, currency exchange,

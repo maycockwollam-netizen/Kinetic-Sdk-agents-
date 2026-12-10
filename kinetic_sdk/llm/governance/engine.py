@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
+import time
 import uuid
 from dataclasses import dataclass, field
 from typing import Any, Callable, Mapping, Sequence
@@ -66,6 +67,7 @@ from kinetic_sdk.llm.governance.quota import QuotaDecision, QuotaManager
 from kinetic_sdk.llm.governance.usage import (
     UsageRecord,
     UsageSource,
+    UsageValidationError,
     normalize_usage,
     unknown_usage,
 )
@@ -115,6 +117,7 @@ class _Approval:
     reservations: list[Reservation]
     quota_grants: list[str]
     quota_keys: list[str]
+    created_at: float = field(default_factory=time.monotonic)
 
 
 class GovernanceEngine:
@@ -145,6 +148,7 @@ class GovernanceEngine:
         #: Post-execution context kept so LATER retry attempts can still land
         #: their per-attempt usage in the ledger without double-settling budgets.
         self._post: dict[str, _Approval] = {}
+        self._approval_ttl = reservation_ttl
         self._lock = threading.RLock()
 
     # --- events / observer -----------------------------------------------
@@ -255,12 +259,17 @@ class GovernanceEngine:
             quota=[QuotaDecision(q[1], q[0], q[2]) for q in quota_status],
             capabilities=None,
         )
-        verdict: PolicyVerdict = self.evaluator.evaluate(context)
+        try:
+            verdict: PolicyVerdict = self.evaluator.evaluate(context)
+        except Exception:
+            # A policy/observer crash must roll back every reservation and
+            # concurrent grant already made — never leave dangling budget or
+            # quota state — then surface the ORIGINAL exception.
+            self._rollback_authorization(reservations, quota_grants)
+            self._emit("POLICY_EVALUATION_ERROR", request_id, detail="policy evaluator raised")
+            raise
         if not verdict.allowed:
-            for r in reservations:
-                self.budget.release(r)
-            for g in quota_grants:
-                self.quota.release_concurrent(g)
+            self._rollback_authorization(reservations, quota_grants)
             self._emit(REQUEST_REJECTED, request_id,
                        reasons=list(verdict.reasons), provider=provider, model=model)
             return self._deny(request_id, provider, model, estimated_cost, unknown_cost,
@@ -311,6 +320,13 @@ class GovernanceEngine:
                 approval = self._post.get(request_id)
             if approval is None:
                 raise GovernanceDeniedError(f"no authorization for request {request_id!r}")
+
+            # Idempotency FIRST: a duplicate completion of the same attempt must
+            # never re-touch budget/quota — the original entry is returned.
+            if attempt_id is not None:
+                existing_entry = self.ledger.get_by_attempt(request_id, attempt_id)
+                if existing_entry is not None:
+                    return existing_entry
 
             if usage is None:
                 source_eff = source or UsageSource.REPORTED
@@ -399,11 +415,35 @@ class GovernanceEngine:
         self._emit(BUDGET_RELEASED, request_id, reason=reason)
 
     def expire_stale(self, max_age: float | None = None) -> int:
-        """Release abandoned budget reservations older than the TTL."""
+        """Release abandoned reservations and prune stale approval state (bounded).
+
+        Bounds memory by retiring ``_approvals``/``_post`` older than the TTL and
+        freeing their budget reservations + quota grants; terminal cleanup keeps
+        accounting intact (idempotent by design, audit history untouched).
+        """
+        ttl = max_age if max_age is not None else getattr(self, "_approval_ttl", 300.0)
+        now = time.monotonic()
+        expired = 0
+        with self._lock:
+            stale = [
+                rid for rid, app in self._approvals.items()
+                if now - app.created_at > ttl
+            ]
+            for rid in stale:
+                app = self._approvals.pop(rid, None)
+                if app is not None:
+                    self._rollback_authorization(app.reservations, app.quota_grants)
+                    expired += 1
+            for rid in list(self._post):
+                app = self._post[rid]
+                if now - app.created_at > ttl:
+                    self._post.pop(rid, None)  # settled; nothing left to release
         count = self.budget.expire_stale(max_age)
-        self._track("governance.reservations_expired", count)
-        self._emit("RESERVATION_EXPIRED", "governance", count=count) if count else None
-        return count
+        expired += count
+        self._track("governance.reservations_expired", expired)
+        if expired:
+            self._emit("RESERVATION_EXPIRED", "governance", count=expired)
+        return expired
 
     # --- helpers -----------------------------------------------------------
 
@@ -426,6 +466,23 @@ class GovernanceEngine:
         if advisory.task_id:
             scopes.append(scope_key("task", advisory.task_id))
         return [s for s in scopes if self.budget.has_limit(s)]
+
+    def _rollback_authorization(self, reservations: Sequence[Reservation], quota_grants: Sequence[str]) -> None:
+        """Best-effort release of budget reservations + concurrent quota grants.
+
+        Never raises: a rollback failure is recorded as an accounting signal
+        rather than letting it mask the primary outcome/exception.
+        """
+        for r in reservations:
+            try:
+                self.budget.release(r)
+            except Exception:  # noqa: BLE001
+                self._track("governance.rollback_failures", 1)
+        for g in quota_grants:
+            try:
+                self.quota.release_concurrent(g)
+            except Exception:  # noqa: BLE001
+                self._track("governance.rollback_failures", 1)
 
     def _deny(self, request_id, provider, model, est_cost, unknown_cost,
               quota_status, *reasons) -> GovernanceDecision:
@@ -475,8 +532,26 @@ class GovernanceEngine:
         except Exception:
             self.release(decision.request_id, reason="execution failed")
             raise
-        entry = self.commit(decision.request_id)
+        entry = self.commit(decision.request_id, usage=self._usage_from_result(result))
         return result, decision, entry
+
+    @staticmethod
+    def _usage_from_result(result: Any) -> UsageRecord | None:
+        """Extract a REPORTED usage record from an execution result, if present.
+
+        If the result carries ``.usage`` (e.g. an LLMResponse), it is
+        normalized and reconciled as ACTUAL usage; otherwise ``None`` makes the
+        commit record UNKNOWN usage (never invented). The caller may still pass
+        ``usage=`` to ``commit`` explicitly without double-counting (idempotent
+        per attempt).
+        """
+        usage = getattr(result, "usage", None)
+        if isinstance(usage, dict) and usage:
+            try:
+                return normalize_usage(usage, UsageSource.REPORTED)
+            except UsageValidationError:
+                return None
+        return None
 
     async def execute_async(self, ctx, fn: Callable[[], Any]) -> tuple[Any, GovernanceDecision, UsageLedgerEntry | None]:
         """Async twin: offloads the sync accounting I/O off the event loop."""
