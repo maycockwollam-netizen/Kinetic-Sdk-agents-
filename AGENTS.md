@@ -459,6 +459,28 @@ behind alias `kinetic-classifier-v1` — never leak the real model name.
   baseline +20 = 1935 expected; only pre-existing TUI fail. Reader:
   `docs/llm_provider_infrastructure.md`.
 
+## LLM intelligent model routing (PR #185, 2026-12)
+- `kinetic_sdk/llm/routing/` — deterministic, explainable provider/model
+  selection engine, independent of Agent Engine. Pipeline stages separated:
+  - `requirements.py` (RouterRequest/RequestAnalyzer; required vs preferred,
+    explicit constraints win over heuristics);
+  - `matching.py` (MATCH/PARTIAL/NO_MATCH/UNKNOWN; UNKNOWN never MATCH; required
+    must MATCH);
+  - `candidates.py` (discover from ProviderRegistry+ModelCatalog; hard filters:
+    registered, required caps, context window, max out, availability,
+    circuit-OPEN; every rejection with reason);
+  - `scoring.py` (ScoreBreakdown; missing cost/latency/reliability EXCLUDED,
+    never favourable; deterministic total->provider->model tie-break);
+  - `policy.py` (Balanced/CapabilityFirst/LowestCost/LowestLatency/
+    ReliabilityFirst/ExplicitModel; no hidden fallback; custom policy via
+    RoutingPolicy subclass);
+  - `router.py` (IntelligentRouter.route -> RoutingDecision (explainable,
+    no secrets), build_client wraps selected provider in ResilientLLMClient so
+    retry/circuit/timeout stay in the Reliability layer).
+- Reuses PR#182 capabilities + PR#183 health/circuit + PR#184 registry/catalog.
+- Test: `tests/test_llm_intelligent_routing.py` (19). Reader:
+  `docs/llm_routing.md`.
+
 ## MCP (Stage 4 — DONE)
 - `mcp/protocol.py` — JSON-RPC 2.0 message layer: `JsonRpcRequest`/
   `JsonRpcResponse`/`JsonRpcNotification` dataclasses, `encode` (one message

@@ -94,6 +94,15 @@ from kinetic_sdk.llm.resilience import (
     RetryPolicy,
     TimeoutPolicy,
 )
+from kinetic_sdk.llm.routing import (
+    IntelligentRouter,
+    NoSuitableModelError,
+    RequestAnalyzer,
+    RouterRequest,
+    RoutingDecision,
+    RoutingPolicy,
+    policy_by_name,
+)
 from kinetic_sdk.llm.usage import UsageAccumulator, UsageSnapshot
 
 __all__ = [
@@ -151,6 +160,13 @@ __all__ = [
     "ResponseParsingError",
     "RetryBudgetExhaustedError",
     "RetryPolicy",
+    "RouterRequest",
+    "RoutingDecision",
+    "RoutingPolicy",
+    "IntelligentRouter",
+    "NoSuitableModelError",
+    "RequestAnalyzer",
+    "policy_by_name",
     "StreamInterruptedError",
     "SyncToAsyncLLMClient",
     "TimeoutPolicy",

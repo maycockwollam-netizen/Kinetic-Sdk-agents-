@@ -197,7 +197,18 @@ a shared conformance battery (`ProviderConformanceSuite`). Agent & Reliability
 layers are untouched — providers expose plain `LLMClient`. Full Reader +
 guides in `docs/llm_provider_infrastructure.md`.
 
-## 9. Remaining enterprise roadmap (NOT this PR)
+## 9. Intelligent Model Routing (PR #185)
+`kinetic_sdk/llm/routing/` adds a deterministic, explainable provider/model
+selection engine (requirements -> discovery -> capability match/filter ->
+scoring -> policy -> decision), composing the #184 registry/catalog and #183
+health/circuit signals. Execution is delegated via `IntelligentRouter.build_client`
+(optionally wrapped in `ResilientLLMClient`), so the router never re-implements
+retry/circuit/timeout and the Agent Engine is untouched. Policies:
+Balanced / CapabilityFirst / LowestCost / LowestLatency / ReliabilityFirst /
+ExplicitModel (custom policies by subclassing `RoutingPolicy`). Reader +
+example: `docs/llm_routing.md`.
+
+## 10. Remaining enterprise roadmap (NOT this PR)
 - Root-run cost/token/time budgets (the subagent `SpawnBudget` and `RunBudget`
   already exist; extending to the LLM layer).
 - OTel/metrics export; external tracing.
