@@ -17,6 +17,18 @@ All notable changes to `kinetic-agent-sdk`. Format loosely follows
   invariants; `Agent`/`AsyncAgent` gain opt-in `execution_excellence` and
   `offer_execution_feedback()`. See
   `docs/architecture/agent_execution_excellence/` + ADR-0006.
+
+- **Advanced Planning & Task Decomposition Engine (PR #192)** —
+  `kinetic_sdk/agent/planning_engine/` adds hierarchical decomposition (M1),
+  a dependency-graph planner with cycle/missing/unreachable validation, topo
+  order and critical path (M2), safe parallel-group suggestions (M3),
+  constraint-aware planning (hard/soft, M4), deterministic plan optimization
+  (M5), independent plan verification with `PlanReadiness` gates (M6), and
+  partial dynamic replanning + `PlanningOrchestrator` and `AdvancedPlanner`
+  (implementing the existing `TaskPlanner`, M7). Produces verified
+  `TaskPlan`s; no second lifecycle/scheduler; replanning preserves completed
+  steps and is bounded by `ReplanningPolicy`. See
+  `docs/architecture/advanced_planning/`, ADR-0005 and the READER.
 - **Agent Intelligence Engine (PR #191)** — `kinetic_sdk/agent/intelligence/`
   with six coordinated capabilities: Goal Understanding (`goal.py`), Reasoning
   Orchestration (`reasoning.py`), Decision Making (`decision.py`), Dynamic
