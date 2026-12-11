@@ -6,6 +6,17 @@ All notable changes to `kinetic-agent-sdk`. Format loosely follows
 ## [Unreleased]
 
 ### Added
+- **Agent Execution Excellence Engine (PR #193)** —
+  `kinetic_sdk/agent/execution_excellence/` unifies four advisory capabilities
+  over one shared `ExecutionContext`: Adaptive Execution (strategies, bounded
+  decisions, safe-retry), Execution Verification (independent,
+  false-completion-proof), Intelligent Tool Orchestration (capability
+  matching/selection/conflict — never bypasses permission/idempotency), and
+  Advanced Context Intelligence (relevance/budgeting/compression/retrieval/
+  preservation). `ExecExcellenceOrchestrator` composes them and enforces safety
+  invariants; `Agent`/`AsyncAgent` gain opt-in `execution_excellence` and
+  `offer_execution_feedback()`. See
+  `docs/architecture/agent_execution_excellence/` + ADR-0006.
 - **Agent Intelligence Engine (PR #191)** — `kinetic_sdk/agent/intelligence/`
   with six coordinated capabilities: Goal Understanding (`goal.py`), Reasoning
   Orchestration (`reasoning.py`), Decision Making (`decision.py`), Dynamic
