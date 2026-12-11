@@ -25,17 +25,27 @@ Design rules encoded here:
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
 
+from kinetic_sdk.agent.checkpoint_store import CheckpointRecord
+from kinetic_sdk.agent.journal import (
+    JournalEntry,
+    JournalKind,
+    incomplete_history,
+)
 from kinetic_sdk.security.redact import redact_secrets
 from kinetic_sdk.tool.base import ToolFailureCategory, ToolResult
 
 __all__ = [
     "RecoveryCategory",
+    "RecoveryDecision",
+    "RecoveryStatus",
     "RecoveryStrategy",
     "classify_exception",
     "classify_tool_result",
+    "recovery_decision",
     "recovery_strategy",
     "should_retry",
 ]
@@ -52,6 +62,8 @@ class RecoveryCategory(str, Enum):
     CANCELLATION = "cancellation"
     PROCESS_INTERRUPTION = "process_interruption"
     CHECKPOINT_CORRUPTION = "checkpoint_corruption"
+    UNKNOWN_OUTCOME = "unknown_outcome"
+    TASK_TIMEOUT = "task_timeout"
     UNKNOWN = "unknown"
 
 
@@ -76,6 +88,8 @@ _STRATEGY: dict[RecoveryCategory, RecoveryStrategy] = {
     RecoveryCategory.CANCELLATION: RecoveryStrategy.NOOP,
     RecoveryCategory.PROCESS_INTERRUPTION: RecoveryStrategy.RESUME,
     RecoveryCategory.CHECKPOINT_CORRUPTION: RecoveryStrategy.ABORT,
+    RecoveryCategory.UNKNOWN_OUTCOME: RecoveryStrategy.NOOP,
+    RecoveryCategory.TASK_TIMEOUT: RecoveryStrategy.RESUME,
     RecoveryCategory.UNKNOWN: RecoveryStrategy.NOOP,
 }
 
@@ -139,7 +153,12 @@ def classify_exception(exc: BaseException, *, redact: bool = True) -> RecoveryCa
     for needle in ("timeout", "ratelimit", "connection", "unavailable", "transport"):
         if needle in lowered_class:
             return RecoveryCategory.PROVIDER_FAILURE
-    if "checkpoint" in lowered_class or "corrupt" in lowered_class:
+    if (
+        "checkpoint" in lowered_class
+        or "corrupt" in lowered_class
+        or "journal" in lowered_class
+    ):
+        # Journal corruption aborts exactly like checkpoint corruption.
         return RecoveryCategory.CHECKPOINT_CORRUPTION
     # CancelledError-like classes (asyncio + frameworks) must not become a
     # provider failure; they are a deliberate cancellation.
@@ -175,3 +194,119 @@ _MESSAGES: dict[RecoveryCategory, str] = {
     RecoveryCategory.CHECKPOINT_CORRUPTION: "checkpoint corrupt; abort rather than loop",
     RecoveryCategory.UNKNOWN: "unclassified failure; no blind retry",
 }
+
+_MESSAGES[RecoveryCategory.UNKNOWN_OUTCOME] = (
+    "execution outcome unknown (interrupted); reconcile, never auto-retry"
+)
+_MESSAGES[RecoveryCategory.TASK_TIMEOUT] = "task timed out; resume from a valid checkpoint"
+
+
+class RecoveryStatus(str, Enum):
+    """The aggregate verdict of a crash-recovery decision (Part 5)."""
+
+    RESUMABLE = "resumable"
+    NEEDS_RECONCILIATION = "needs_reconciliation"
+    NEEDS_APPROVAL = "needs_approval"
+    UNRECOVERABLE = "unrecoverable"
+
+
+@dataclass(frozen=True)
+class RecoveryDecision:
+    """Deterministic outcome of examining one task's durability evidence.
+
+    Attributes:
+        task_id: The task examined.
+        status: One of :class:`RecoveryStatus`.
+        reasons: Human-readable list of why the status was chosen.
+        checkpoint: The valid checkpoint if one loaded (else ``None``).
+        unknown_executions: ``tool.requested``/``execution_started`` records
+            with no completed marker (side effects of unknown outcome).
+        journal_problems: Sequence/integrity problems found in the journal.
+    """
+
+    task_id: str
+    status: RecoveryStatus
+    reasons: list[str] = field(default_factory=list)
+    checkpoint: CheckpointRecord | None = None
+    unknown_executions: tuple[JournalEntry, ...] = ()
+    journal_problems: list[str] = field(default_factory=list)
+
+
+def recovery_decision(
+    task_id: str,
+    *,
+    checkpoint: CheckpointRecord | None,
+    journal_entries: tuple[JournalEntry, ...],
+    journal_problems: list[str] | None = None,
+) -> RecoveryDecision:
+    """Reconstruct-and-decide for a task (Part 5.1, 5.2).
+
+    The verdict is deliberately conservative:
+
+    * A corrupt journal (``journal_problems`` non-empty) or a missing
+      checkpoint => ``UNRECOVERABLE`` (never guess state).
+    * ``tool.requested``/``execution_started`` with no completed marker =>
+      ``NEEDS_RECONCILIATION`` (side effects of UNKNOWN outcome; never
+      blindly retried).
+    * ``approval.requested`` without ``approval.resolved`` =>
+      ``NEEDS_APPROVAL``.
+    * Otherwise ``RESUMABLE`` with the checkpoint to resume from.
+
+    Ownership/lease gating is a separate concern (see ``agent/concurrency``);
+    this decision only answers "do we have enough durable evidence to resume
+    safely?".
+    """
+    problems = list(journal_problems or [])
+    if problems:
+        return RecoveryDecision(
+            task_id=task_id,
+            status=RecoveryStatus.UNRECOVERABLE,
+            reasons=["journal is not consistent: " + "; ".join(problems)],
+            journal_problems=problems,
+        )
+    if checkpoint is None:
+        return RecoveryDecision(
+            task_id=task_id,
+            status=RecoveryStatus.UNRECOVERABLE,
+            reasons=["no valid checkpoint to resume from"],
+        )
+    unknown = incomplete_history(journal_entries, task_id=task_id)
+    reasons: list[str] = []
+    if unknown:
+        reasons.append(
+            f"{len(unknown)} execution(s) have unknown outcome "
+            "(interrupted before completion); reconcile, do not auto-retry"
+        )
+    pending_approval = _pending_approval(journal_entries, task_id=task_id)
+    if pending_approval:
+        reasons.append("approval is pending for a tool call")
+    if unknown:
+        status = RecoveryStatus.NEEDS_RECONCILIATION
+    elif pending_approval:
+        status = RecoveryStatus.NEEDS_APPROVAL
+    else:
+        status = RecoveryStatus.RESUMABLE
+        reasons.append("durable evidence sufficient; resume from checkpoint")
+    return RecoveryDecision(
+        task_id=task_id,
+        status=status,
+        reasons=reasons,
+        checkpoint=checkpoint,
+        unknown_executions=unknown,
+        journal_problems=[],
+    )
+
+
+def _pending_approval(
+    entries: tuple[JournalEntry, ...], task_id: str
+) -> bool:
+    """True when an ``approval.requested`` has no later ``approval.resolved``."""
+    scope = [e for e in entries if task_id is None or e.task_id == task_id]
+    requested = 0
+    resolved = 0
+    for entry in scope:
+        if entry.kind is JournalKind.APPROVAL_REQUESTED:
+            requested += 1
+        elif entry.kind is JournalKind.APPROVAL_RESOLVED:
+            resolved += 1
+    return requested > resolved

@@ -40,6 +40,10 @@ from kinetic_sdk.agent.checkpoint import (
     save_pending_confirmation_checkpoint,
     trim_resolved_call,
 )
+from kinetic_sdk.agent.checkpoint_store import (
+    CheckpointRecord,
+    CheckpointStore,
+)
 from kinetic_sdk.agent.classifier import DefaultClassifier, TaskClassifier
 from kinetic_sdk.agent.effort import Effort, EffortContext, EffortPolicy
 from kinetic_sdk.agent.execution import (
@@ -49,8 +53,13 @@ from kinetic_sdk.agent.execution import (
     resolve_max_transient_retries,
     resolve_tool_timeout,
 )
+from kinetic_sdk.agent.execution_idempotency import (
+    ExecutionOutcome,
+    ToolExecutionRegistry,
+    classify_side_effect,
+)
 from kinetic_sdk.agent.gating import confirmation_decision, deny_call
-from kinetic_sdk.agent.ids import attempt_id
+from kinetic_sdk.agent.ids import attempt_id, new_tool_execution_id
 from kinetic_sdk.agent.journal import ExecutionJournal, JournalRecorder
 from kinetic_sdk.agent.memory_wiring import (
     clear_working_memory as _clear_working_memory_impl,
@@ -92,6 +101,7 @@ from kinetic_sdk.agent.stuck_detector import StuckDetector
 from kinetic_sdk.agent.task import (
     CompletionPolicy,
     ReplanningPolicy,
+    StepStatus,
     TaskPlan,
     TaskPlanner,
     TaskStatus,
@@ -330,6 +340,9 @@ class Agent:
         completion_policy: CompletionPolicy | None = None,
         max_completion_retries: int = 1,
         replanning_policy: ReplanningPolicy | None = None,
+        checkpoint_store: CheckpointStore | None = None,
+        session_id: str = "",
+        tool_execution_registry: ToolExecutionRegistry | None = None,
     ) -> None:
         self.llm = llm
         #: Optional persistence backend. When set (and no explicit ``state``
@@ -501,6 +514,20 @@ class Agent:
         #: redacted and schema-versioned.
         self.journal = journal
         self._journal_recorder: JournalRecorder | None = None
+        #: Persistent crash-recovery checkpoint store (M2). When set, a
+        #: :class:`CheckpointRecord` is written at the same replay-valid
+        #: boundaries as the conversation store, capturing the active task plan
+        #: (revision + completed/pending steps) for safe resume.
+        self.checkpoint_store = checkpoint_store
+        #: Session correlation carried into checkpoints (may be ``""``).
+        self.session_id = session_id
+        #: Optional durable tool-execution outcome registry (M4). When set,
+        #: write/destructive tool dispatches are gated so a known-duplicate or
+        #: UNKNOWN-outcome execution is never re-run.
+        self.tool_execution_registry = tool_execution_registry
+        #: A task plan restored from a checkpoint before run() (crash resume);
+        #: ``_setup_task_execution`` reuses it instead of planning afresh.
+        self._restored_plan: TaskPlan | None = None
         #: Per-run tool-call attempt counters (retries) for journal correlation.
         self._tool_attempts: dict[str, int] = {}
         #: Optional explicit task planner (see :mod:`task`). When set, a
@@ -725,6 +752,12 @@ class Agent:
                 {"mode": self.mode.value, "tools": list(self._tools), "max_iterations": self.max_iterations},
             )
 
+        else:
+            # Crash-resume path: reuse the plan restored from a checkpoint (so
+            # completed steps are NOT re-run) and wire the journal recorder to
+            # the same task_id. run_started was emitted by the original run.
+            self._setup_task_execution(user_message)
+
         final_text = ""
         try:
             final_text = self._run_loop(
@@ -918,6 +951,31 @@ class Agent:
     def cancelled(self) -> bool:
         """True after :meth:`cancel` until the next :meth:`run` starts."""
         return self._cancel_event.is_set()
+
+    def restore_task_plan(self, task_plan: TaskPlan, *, run_id: str | None = None) -> None:
+        """Seed a crash-recovered task plan before :meth:`run`.
+
+        Called by a recovery harness after :func:`recovery_decision` returns
+        ``RESUMABLE``. The plan's step statuses are preserved, so the resumed
+        run never re-executes completed steps. ``run_id`` becomes the resumed
+        run's id (defaults to a fresh one); ``task_id`` is preserved for
+        journal/checkpoint correlation.
+        """
+        self._restored_plan = task_plan
+        self._resuming_checkpoint = True
+        self._run_id = run_id or str(uuid.uuid4())
+        self._run_started = time.perf_counter()
+
+    def close(self) -> None:
+        """Release runtime-owned worker resources (the tool thread pool).
+
+        Idempotent. Does not close the journal/checkpoint store — those may be
+        shared and are owned by the configured :class:`ReliabilityRuntime`.
+        """
+        executor = getattr(self, "_executor", None)
+        if executor is not None:
+            executor.shutdown(wait=False, cancel_futures=False)
+            self._executor = None
 
     def _run_loop(
         self,
@@ -1357,6 +1415,22 @@ class Agent:
         """Wire the optional task plan + journal for this run (opt-in)."""
         self._completion_retries_left = self.max_completion_retries
         self._tool_attempts = {}
+        # Crash-resume: adopt the plan restored from a checkpoint verbatim
+        # (step statuses preserved => completed steps are never re-run). No new
+        # task.created/plan_created markers are written for the original task.
+        if self._restored_plan is not None:
+            self.task_plan = self._restored_plan
+            self._restored_plan = None
+            self.state.metadata["plan"] = self.task_plan.to_prompt()
+            if self.journal is not None:
+                self._journal_recorder = JournalRecorder(
+                    self.journal,
+                    correlation_id=self._run_id or "",
+                    task_id=self.task_plan.task_id,
+                )
+            else:
+                self._journal_recorder = None
+            return
         if self.journal is None and self.task_planner is None:
             self.task_plan = None
             self._journal_recorder = None
@@ -1589,6 +1663,53 @@ class Agent:
                     "agent.replay_persist_failed",
                     {"error": redact_secrets(f"{type(exc).__name__}: {exc}")},
                 )
+        # Crash-recovery checkpoint: capture the active TaskPlan at the same
+        # safe boundary as the conversation store (M2, PR #190).
+        self._maybe_write_task_checkpoint()
+
+    def _maybe_write_task_checkpoint(self) -> None:
+        """Persist a durable checkpoint of the active task plan (fail-soft).
+
+        Writes only when a checkpoint store is wired AND a task plan exists.
+        The completed/pending step split is what lets a resumed run skip steps
+        that already finished (never re-run).
+        """
+        if self.checkpoint_store is None or self.task_plan is None:
+            return
+        try:
+            completed = [
+                step.step_id
+                for step in self.task_plan.steps
+                if step.status is StepStatus.COMPLETED
+            ]
+            pending = [
+                step.step_id
+                for step in self.task_plan.steps
+                if step.status is not StepStatus.COMPLETED
+            ]
+            journal_seq = 0
+            if self.journal is not None:
+                entries = self.journal.entries()
+                journal_seq = entries[-1].sequence if entries else 0
+            record = CheckpointRecord.from_plan(
+                task_id=self.task_plan.task_id,
+                plan=self.task_plan.to_dict(),
+                plan_revision=self.task_plan.revision,
+                completed_steps=completed,
+                pending_steps=pending,
+                runtime_state=checkpoint_runtime_state(self),
+                session_id=self.session_id,
+                journal_sequence=journal_seq,
+            )
+            saved_id = self.checkpoint_store.save(record)
+            if self._journal_recorder is not None:
+                self._journal_recorder.checkpoint_created(saved_id, journal_seq)
+        except Exception as exc:  # noqa: BLE001 - durability is best-effort
+            logger.warning("Failed to write task checkpoint: %s", exc)
+            self._emit(
+                "agent.checkpoint_failed",
+                {"error": redact_secrets(f"{type(exc).__name__}: {exc}")},
+            )
 
     def _assistant_content(self, response: LLMResponse) -> Any:
         """Build the assistant message ``content`` to store in history.
@@ -1980,18 +2101,56 @@ class Agent:
             )
 
     def _invoke_tool(self, tool: Tool, arguments: dict[str, Any]) -> ToolResult:
-        """Invoke a tool once, normalising duration and unexpected exceptions."""
+        """Invoke a tool once, normalising duration and unexpected exceptions.
+
+        When a durable :attr:`tool_execution_registry` is configured AND the
+        tool is a write/destructive one carrying an idempotency key, the
+        dispatch is gated (M4): a SUCCEEDED/UNKNOWN outcome or a
+        non-idempotent/unknown side effect is never re-run — the recorded
+        outcome is returned instead, preventing a duplicate side effect.
+        """
         started = time.perf_counter()
+        registry_key: str | None = None
+        if self._accepts_idempotency_key(tool) and self._needs_idempotency_key(tool):
+            registry_key = self._idempotency_key(tool, arguments)
+            if (
+                self.tool_execution_registry is not None
+                and not self.tool_execution_registry.should_execute(registry_key)
+            ):
+                return ToolResult(
+                    error=(
+                        f"skipped: tool execution already has a known outcome "
+                        f"for idempotency key {registry_key[:8]}"
+                    )
+                )
         try:
             kwargs = dict(arguments)
-            if self._accepts_idempotency_key(tool) and self._needs_idempotency_key(tool):
-                kwargs["idempotency_key"] = self._idempotency_key(tool, arguments)
+            if registry_key is not None:
+                kwargs["idempotency_key"] = registry_key
+                if self.tool_execution_registry is not None:
+                    self.tool_execution_registry.record_attempt(
+                        registry_key,
+                        new_tool_execution_id(
+                            self.task_plan.task_id if self.task_plan else None,
+                            None,
+                            tool.name,
+                        ),
+                        classify_side_effect(tool),
+                    )
             result = tool.execute(**kwargs)
             if not isinstance(result, ToolResult):
                 result = ToolResult(output=result)
+            if registry_key is not None and self.tool_execution_registry is not None:
+                self.tool_execution_registry.record_outcome(
+                    registry_key,
+                    ExecutionOutcome.FAILED if result.is_error else ExecutionOutcome.SUCCEEDED,
+                )
         except Exception as exc:  # noqa: BLE001 - surface as tool error
             logger.exception("Tool %s raised", tool.name)
             result = ToolResult(error=f"{type(exc).__name__}: {exc}")
+            if registry_key is not None and self.tool_execution_registry is not None:
+                # Outcome genuinely unknown (maybe a side effect happened).
+                self.tool_execution_registry.record_outcome(registry_key, ExecutionOutcome.UNKNOWN)
         # Stamp the measurement (and a crude output-token estimate) on a COPY:
         # a tool may return a shared/cached ToolResult instance, and mutating
         # it would race concurrent calls and corrupt the preceding callers'

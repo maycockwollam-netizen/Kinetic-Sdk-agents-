@@ -6,6 +6,20 @@ All notable changes to `kinetic-agent-sdk`. Format loosely follows
 ## [Unreleased]
 
 ### Added
+- **Enterprise durable execution runtime (PR #190)** — `agent/journal.py`
+  gains `SqliteJournal` (WAL, transactional, `user_version` migrations,
+  `quick_check` integrity, thread-safe InMemory); new `checkpoint_store.py`
+  (versioned, integrity-checked `CheckpointRecord` + `SqliteCheckpointStore`),
+  `execution_idempotency.py` (`SideEffectClass`,
+  `ToolExecutionRegistry`), `concurrency.py` (`TaskOwnershipRegistry` leases)
+  and `runtime.py` (`ReliabilityRuntime` with `shutdown()`). `Agent`/
+  `AsyncAgent` gain opt-in `checkpoint_store`/`session_id`/
+  `tool_execution_registry` wiring, a crash-resume `restore_task_plan()`,
+  `close()` and `_maybe_write_task_checkpoint`. `recovery.py` now yields a
+  `RecoveryDecision` (RESUMABLE/NEEDS_RECONCILIATION/NEEDS_APPROVAL/
+  UNRECOVERABLE). Validated by real subprocess process-restart tests.
+  See `docs/architecture/enterprise_runtime_reliability/` and
+  `docs/adr/0003-durable-execution-runtime.md`.
 - **Enterprise agent core orchestration (PR #189)** — new pure, runtime-agnostic
   `agent/` modules: `task.py` (`TaskPlan`/`TaskStep`/`TaskStatus` lifecycle with
   atomic validated transitions, `CompletionPolicy`, `ReplanningPolicy`,
