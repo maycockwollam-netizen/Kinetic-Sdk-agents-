@@ -1,0 +1,1 @@
+# Performance: NOT BENCHMARKED. Engines are O(n)-predominant; retrieval/graph bounded; overhead is negligible (pure decision logic).

@@ -1,0 +1,1 @@
+#196 Self-Evaluation: dimensions + independent scoring; PASSED/PARTIAL/FAILED/BLOCKED/NOT_EVALUATED (no false PASS without evidence); regression detection.

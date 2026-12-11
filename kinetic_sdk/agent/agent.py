@@ -350,6 +350,7 @@ class Agent:
         tool_execution_registry: ToolExecutionRegistry | None = None,
         intelligence: IntelligenceOrchestrator | None = None,
         execution_excellence: Any | None = None,
+        autonomy: Any | None = None,
     ) -> None:
         self.llm = llm
         #: Optional persistence backend. When set (and no explicit ``state``
@@ -544,6 +545,9 @@ class Agent:
         #: caller routes through Agent Core; it never executes or grants.
         self.execution_excellence = execution_excellence
         self.exec_result: Any | None = None
+        #: Optional Phase-1 autonomy orchestrator (PR #194-#201), advisory.
+        self.autonomy = autonomy
+        self.autonomy_result: Any | None = None
         #: A task plan restored from a checkpoint before run() (crash resume);
         #: ``_setup_task_execution`` reuses it instead of planning afresh.
         self._restored_plan: TaskPlan | None = None

@@ -1,0 +1,1 @@
+#199 Predictive Decision: weighted cost/latency/failure ranking; deterministic fallback when no data (never fabricates confidence).

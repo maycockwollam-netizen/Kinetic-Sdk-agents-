@@ -1,0 +1,1 @@
+# Testing: tests/test_autonomy.py (unit per engine, orchestrator, security no-bypass, Agent opt-in parity, sync/async parity).

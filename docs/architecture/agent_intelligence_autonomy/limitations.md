@@ -1,0 +1,1 @@
+# Limitations: MemoryIntelligence reuses existing memory provider (no new vector DB); Learning is advisory; predictive uses heuristics when no predictor; skills registry is opt-in.

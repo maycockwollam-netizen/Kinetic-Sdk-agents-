@@ -1,0 +1,1 @@
+#194 Memory Intelligence: tiers (working/session/episodic/semantic/long-term), store/search/update/delete/consolidate/rank/expire/dedupe; hybrid keyword+optional semantic retrieval; retention (never auto-persist).

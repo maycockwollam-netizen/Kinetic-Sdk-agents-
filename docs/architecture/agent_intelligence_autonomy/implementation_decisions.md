@@ -1,0 +1,1 @@
+# Implementation decisions: reuse kinetic_sdk.memory/execution_excellence.verification; keep engines pure + offline; single autonomy package (not a second Agent Core).
