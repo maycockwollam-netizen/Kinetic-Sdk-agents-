@@ -1,0 +1,1 @@
+#198 Task Management: prioritisation, progress, cancel, stale/blocked detection, resource budgets; advisory (execution stays in Agent Core).

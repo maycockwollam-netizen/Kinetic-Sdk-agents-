@@ -1,0 +1,1 @@
+# Security: engines are advisory; no permission/approval/governance bypass; no secret storage; no self-modifying code; no granting; no skill auto-trust.

@@ -1,0 +1,1 @@
+# Evaluation: deterministic unit/behavioral pass rate measured (25 tests). Real execution success rates are NOT MEASURED (need live runtime).

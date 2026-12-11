@@ -6,6 +6,18 @@ All notable changes to `kinetic-agent-sdk`. Format loosely follows
 ## [Unreleased]
 
 ### Added
+- **Phase 1 — Advanced Agent Intelligence & Autonomy (PR #194-#201)** —
+  `kinetic_sdk/agent/autonomy/` adds eight advisory engines over one shared
+  `PhaseContext`: Memory Intelligence (#194, tiers + hybrid retrieval +
+  retention, reuses `kinetic_sdk.memory`), Learning (#195, evidence-based
+  strategy recommendations), Self-Evaluation (#196, PASSED..NOT_EVALUATED +
+  regression), Knowledge Graph (#197, provenance + bounds), Task Management
+  (#198, prioritise/progress/cancel/stale/blocked/budget), Predictive Decision
+  (#199, weighted ranking + deterministic fallback), Skill Intelligence (#200,
+  registry/selection/audit, never auto-trusts), Experience Optimization (#201,
+  progress + redundant-call flagging). `AutonomyOrchestrator` composes them with
+  selective activation + graceful degradation; `Agent`/`AsyncAgent` gain opt-in
+  `autonomy`. See `docs/architecture/agent_intelligence_autonomy/` + ADR-0007.
 - **Agent Execution Excellence Engine (PR #193)** —
   `kinetic_sdk/agent/execution_excellence/` unifies four advisory capabilities
   over one shared `ExecutionContext`: Adaptive Execution (strategies, bounded

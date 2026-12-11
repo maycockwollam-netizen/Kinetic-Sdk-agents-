@@ -1,0 +1,1 @@
+#200 Skill Intelligence: register/validate/enable; capability-selection with provenance; never executes or trusts unapproved skills.

@@ -1,0 +1,1 @@
+# Integration: AutonomyOrchestrator(engine=...); Agent(task=... may wire autonomy); selective activation; no circular imports; engines degrade gracefully.

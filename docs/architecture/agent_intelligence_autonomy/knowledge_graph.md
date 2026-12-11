@@ -1,0 +1,1 @@
+#197 Knowledge Graph: typed nodes/edges + provenance + bounds (max_nodes/max_depth), evidence-backed association, duplicate detection.

@@ -1,0 +1,1 @@
+# Public API: autonomous importable from kinetic_sdk.agent.autonomy; Agent/AsyncAgent opt-in `autonomy` param; all Additive (no constructor signature breaks).
