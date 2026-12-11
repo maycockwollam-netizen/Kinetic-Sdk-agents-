@@ -1,0 +1,1 @@
+# Performance: NOT BENCHMARKED (no live distributed harness). Pure/deterministic decision logic; bounded registries/queues.

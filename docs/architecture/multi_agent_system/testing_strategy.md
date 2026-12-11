@@ -1,0 +1,1 @@
+# tests/test_multi_agent.py: unit per engine + security + Agent opt-in parity + async parity.

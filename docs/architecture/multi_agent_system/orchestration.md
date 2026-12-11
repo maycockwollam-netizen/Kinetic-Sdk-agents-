@@ -1,0 +1,1 @@
+# MultiAgentOrchestrator composes the five with selective activation + graceful degradation; safety boundaries enforced.

@@ -351,6 +351,7 @@ class Agent:
         intelligence: IntelligenceOrchestrator | None = None,
         execution_excellence: Any | None = None,
         autonomy: Any | None = None,
+        multi_agent: Any | None = None,
     ) -> None:
         self.llm = llm
         #: Optional persistence backend. When set (and no explicit ``state``
@@ -548,6 +549,8 @@ class Agent:
         #: Optional Phase-1 autonomy orchestrator (PR #194-#201), advisory.
         self.autonomy = autonomy
         self.autonomy_result: Any | None = None
+        #: Optional Multi-Agent orchestrator (Phase 2, PR #202-#206), advisory.
+        self.multi_agent = multi_agent
         #: A task plan restored from a checkpoint before run() (crash resume);
         #: ``_setup_task_execution`` reuses it instead of planning afresh.
         self._restored_plan: TaskPlan | None = None

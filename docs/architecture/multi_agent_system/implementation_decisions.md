@@ -1,0 +1,1 @@
+# Reuse Agent Core/runtime/verification/recovery; keep offline/deterministic; single multi_agent package (not a parallel stack).

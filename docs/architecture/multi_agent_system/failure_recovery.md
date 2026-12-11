@@ -1,0 +1,1 @@
+# Distinguishes safe-to-retry / reconcile / approve / unrecoverable; never promises exactly-once external side effects; non-idempotent tools require reconciliation/approval.
