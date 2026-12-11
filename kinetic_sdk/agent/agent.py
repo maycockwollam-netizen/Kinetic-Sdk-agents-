@@ -349,6 +349,7 @@ class Agent:
         session_id: str = "",
         tool_execution_registry: ToolExecutionRegistry | None = None,
         intelligence: IntelligenceOrchestrator | None = None,
+        execution_excellence: Any | None = None,
     ) -> None:
         self.llm = llm
         #: Optional persistence backend. When set (and no explicit ``state``
@@ -538,6 +539,11 @@ class Agent:
         self.intelligence = intelligence
         self.intelligence_result: Any | None = None
         self._intelligence_brief = ""
+        #: Optional Execution Excellence orchestrator (PR #193). Advisory: it
+        #: produces adaptive decisions / verification / tool selection that the
+        #: caller routes through Agent Core; it never executes or grants.
+        self.execution_excellence = execution_excellence
+        self.exec_result: Any | None = None
         #: A task plan restored from a checkpoint before run() (crash resume);
         #: ``_setup_task_execution`` reuses it instead of planning afresh.
         self._restored_plan: TaskPlan | None = None
@@ -1012,6 +1018,38 @@ class Agent:
         if executor is not None:
             executor.shutdown(wait=False, cancel_futures=False)
             self._executor = None
+
+    def offer_execution_feedback(
+        self,
+        *,
+        step_id: str | None = None,
+        tool_name: str | None = None,
+        result: Any | None = None,
+        verification_failed: bool = False,
+    ) -> Any | None:
+        """Offer runtime feedback to the Execution Excellence engine (opt-in).
+
+        Returns the adaptive decision (or ``None`` when the engine isn't wired).
+        Advisory: the caller routes the returned decision through Agent Core's
+        own controls (retry/cancel/replan are loop-owned).
+        """
+        if self.execution_excellence is None:
+            return None
+        from kinetic_sdk.agent.execution_excellence.adaptive import RuntimeFeedback
+
+        feedback = RuntimeFeedback(
+            task_id=self.session_id or str(self._run_id or ""),
+            step_id=step_id,
+            tool_name=tool_name,
+            tool_result=result,
+            verification_failed=verification_failed,
+        )
+        from kinetic_sdk.agent.execution_excellence.context import ExecutionContext
+
+        self.exec_result = self.execution_excellence.run_feedback(
+            ExecutionContext(task_id=self.session_id or str(self._run_id or "")), feedback
+        )
+        return self.exec_result.decision
 
     def _run_loop(
         self,

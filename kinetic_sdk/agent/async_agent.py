@@ -290,6 +290,7 @@ class AsyncAgent:
         session_id: str = "",
         tool_execution_registry: ToolExecutionRegistry | None = None,
         intelligence: IntelligenceOrchestrator | None = None,
+        execution_excellence: Any | None = None,
     ) -> None:
         if isinstance(llm, AsyncLLMClient):
             self.llm: AsyncLLMClient = llm
@@ -488,6 +489,9 @@ class AsyncAgent:
         self.intelligence = intelligence
         self.intelligence_result: Any | None = None
         self._intelligence_brief = ""
+        #: Optional Execution Excellence orchestrator (PR #193), advisory.
+        self.execution_excellence = execution_excellence
+        self.exec_result: Any | None = None
         self._restored_plan: TaskPlan | None = None
         self._tool_attempts: dict[str, int] = {}
         #: Optional explicit task planner (see :mod:`task`).
@@ -841,6 +845,23 @@ class AsyncAgent:
         self._resuming_checkpoint = True
         self._run_id = run_id or str(uuid.uuid4())
         self._run_started = time.perf_counter()
+
+    def offer_execution_feedback(self, *, step_id=None, tool_name=None, result=None,
+                                 verification_failed=False) -> Any | None:
+        """Offers runtime feedback to the Execution Excellence engine (opt-in);
+        returns the adaptive decision admon (mirror sync). Advisory only."""
+        if self.execution_excellence is None:
+            return None
+        from kinetic_sdk.agent.execution_excellence.adaptive import RuntimeFeedback
+        from kinetic_sdk.agent.execution_excellence.context import ExecutionContext
+
+        self.exec_result = self.execution_excellence.run_feedback(
+            ExecutionContext(task_id=self.session_id or str(self._run_id or "")),
+            RuntimeFeedback(task_id=self.session_id or str(self._run_id or ""),
+                            step_id=step_id, tool_name=tool_name, tool_result=result,
+                            verification_failed=verification_failed),
+        )
+        return self.exec_result.decision
 
     def close(self) -> None:
         """Release runtime-owned worker resources (async: none by default).
