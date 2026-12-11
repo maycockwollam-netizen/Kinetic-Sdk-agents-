@@ -6,6 +6,17 @@ All notable changes to `kinetic-agent-sdk`. Format loosely follows
 ## [Unreleased]
 
 ### Added
+- **Agent Intelligence Engine (PR #191)** — `kinetic_sdk/agent/intelligence/`
+  with six coordinated capabilities: Goal Understanding (`goal.py`), Reasoning
+  Orchestration (`reasoning.py`), Decision Making (`decision.py`), Dynamic
+  Strategy Selection (`strategy.py`), Uncertainty Handling (`uncertainty.py`)
+  and Reflection & Self-Correction (`reflection.py`), unified by
+  `IntelligenceOrchestrator` over one shared `IntelligenceContext`. Pure and
+  runtime-agnostic; emits `intelligence.*` events with correlation ids;
+  honouring budgets/deadline/cancellation. Opt-in `Agent(...,
+  intelligence=...)` prepends a goal brief and attaches `intelligence_result`.
+  See `docs/architecture/agent_intelligence/`, ADR-0004 and
+  `kinetic_sdk/agent/intelligence/README.md`.
 - **Enterprise durable execution runtime (PR #190)** — `agent/journal.py`
   gains `SqliteJournal` (WAL, transactional, `user_version` migrations,
   `quick_check` integrity, thread-safe InMemory); new `checkpoint_store.py`
