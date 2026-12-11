@@ -615,6 +615,46 @@ def create_task_plan_safe(
     return transition_task(plan, TaskStatus.RUNNING)
 
 
+def task_plan_from_dict(data: dict[str, Any]) -> "TaskPlan":
+    """Rebuild a :class:`TaskPlan` from :meth:`TaskPlan.to_dict` (round-trip).
+
+    Preserves step ids, statuses and dependencies exactly, so a checkpointed
+    plan (written via ``to_dict``) can be restored for crash resume without
+    re-running completed steps. Validates IDs/types; raises ``ValueError`` on
+    malformed input.
+    """
+    steps_data = data.get("steps")
+    if not isinstance(steps_data, list):
+        raise ValueError("plan dict is missing a 'steps' list")
+    steps: list[TaskStep] = []
+    for item in steps_data:
+        if not isinstance(item, dict):
+            raise ValueError("each step must be a dict")
+        steps.append(
+            TaskStep(
+                step_id=str(item.get("step_id", "")),
+                title=str(item.get("title", "")),
+                depends_on=tuple(item.get("depends_on", ())),
+                status=StepStatus(str(item.get("status", StepStatus.PENDING.value))),
+                tool=item.get("tool"),
+                retry_policy=dict(item.get("retry_policy", {})),
+                metadata=dict(item.get("metadata", {})),
+            )
+        )
+    plan = TaskPlan(
+        task_id=str(data.get("task_id", "")),
+        goal=str(data.get("goal", "")),
+        steps=tuple(steps),
+        revision=int(data.get("revision", 1)),
+        status=TaskStatus(str(data.get("status", TaskStatus.CREATED.value))),
+        created_at=str(data.get("created_at", "")),
+        updated_at=str(data.get("updated_at", "")),
+        correlation_id=str(data.get("correlation_id", "")),
+        metadata=dict(data.get("metadata", {})),
+    )
+    return plan
+
+
 def should_advance_steps(plan: TaskPlan) -> TaskPlan:
     """Promote every PENDING step whose dependencies are all COMPLETED to READY."""
     changed = False

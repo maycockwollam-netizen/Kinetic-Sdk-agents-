@@ -8,12 +8,34 @@ from kinetic_sdk.agent.async_classifier import (
     AsyncTaskClassifier,
 )
 from kinetic_sdk.agent.budget import RunBudget, RunBudgetExceeded
+from kinetic_sdk.agent.checkpoint_store import (
+    CHECKPOINT_SCHEMA_VERSION,
+    CheckpointCorruptionError,
+    CheckpointRecord,
+    CheckpointStore,
+    CheckpointStoreError,
+    InMemoryCheckpointStore,
+    SqliteCheckpointStore,
+)
 from kinetic_sdk.agent.classifier import (
     Classification,
     DefaultClassifier,
     LiteLLMClassifier,
     TaskClassifier,
     TaskComplexity,
+)
+from kinetic_sdk.agent.concurrency import (
+    TaskLease,
+    TaskOwnershipError,
+    TaskOwnershipRegistry,
+)
+from kinetic_sdk.agent.execution_idempotency import (
+    ExecutionOutcome,
+    InMemoryToolExecutionRegistry,
+    SideEffectClass,
+    SqliteToolExecutionRegistry,
+    ToolExecutionRegistry,
+    classify_side_effect,
 )
 from kinetic_sdk.agent.identity import (
     agent_id_for,
@@ -36,6 +58,8 @@ from kinetic_sdk.agent.journal import (
     JournalKind,
     JournalRecorder,
     JsonFileJournal,
+    SqliteJournal,
+    incomplete_history,
 )
 from kinetic_sdk.agent.modes import AgentMode
 from kinetic_sdk.agent.planning import (
@@ -47,13 +71,17 @@ from kinetic_sdk.agent.planning import (
 )
 from kinetic_sdk.agent.recovery import (
     RecoveryCategory,
+    RecoveryDecision,
+    RecoveryStatus,
     RecoveryStrategy,
     classify_exception,
     classify_tool_result,
+    recovery_decision,
     recovery_strategy,
     should_retry,
 )
 from kinetic_sdk.agent.result import AgentResult
+from kinetic_sdk.agent.runtime import ReliabilityRuntime
 from kinetic_sdk.agent.settings import AgentSettings
 from kinetic_sdk.agent.stuck_detector import StuckDetector
 from kinetic_sdk.agent.task import (
@@ -69,6 +97,7 @@ from kinetic_sdk.agent.task import (
     apply_tool_step_progress,
     mark_step_tool_result,
     new_task_plan,
+    task_plan_from_dict,
     task_plan_from_plan,
     transition_step,
     transition_task,
@@ -83,6 +112,29 @@ __all__ = [
     "CompletionPolicy",
     "ExecutionIds",
     "ExecutionJournal",
+    "CHECKPOINT_SCHEMA_VERSION",
+    "CheckpointCorruptionError",
+    "CheckpointRecord",
+    "CheckpointStore",
+    "CheckpointStoreError",
+    "ExecutionOutcome",
+    "InMemoryCheckpointStore",
+    "InMemoryToolExecutionRegistry",
+    "ReliabilityRuntime",
+    "SideEffectClass",
+    "SqliteCheckpointStore",
+    "SqliteJournal",
+    "SqliteToolExecutionRegistry",
+    "TaskLease",
+    "TaskOwnershipError",
+    "TaskOwnershipRegistry",
+    "ToolExecutionRegistry",
+    "classify_side_effect",
+    "incomplete_history",
+    "recovery_decision",
+    "task_plan_from_dict",
+    "RecoveryDecision",
+    "RecoveryStatus",
     "JOURNAL_SCHEMA_VERSION",
     "InMemoryJournal",
     "JournalEntry",
