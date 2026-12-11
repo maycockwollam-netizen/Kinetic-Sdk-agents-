@@ -6,6 +6,17 @@ All notable changes to `kinetic-agent-sdk`. Format loosely follows
 ## [Unreleased]
 
 ### Added
+- **Enterprise agent core orchestration (PR #189)** — new pure, runtime-agnostic
+  `agent/` modules: `task.py` (`TaskPlan`/`TaskStep`/`TaskStatus` lifecycle with
+  atomic validated transitions, `CompletionPolicy`, `ReplanningPolicy`,
+  `StaticTaskPlanner`), `journal.py` (schema-versioned, redacted, append-only
+  execution journal + `JournalRecorder`), `recovery.py` (one `RecoveryCategory`
+  strategy table) and `ids.py` (request/task/step/attempt/tool-execution
+  identities). Both `Agent` and `AsyncAgent` gain opt-in `journal`,
+  `task_planner`, `completion_policy` and `replanning_policy` wiring; the async
+  loop also gains the adaptive `effort_policy` (sync/async parity, PAR-1).
+  See `docs/adr/0002-enterprise-agent-core-orchestration.md` and
+  `docs/architecture/enterprise_agent_core/`.
 - **Codebase mapping tool** — `CodebaseMapTool` builds a cached, AST-derived
   Python module import map, exposes direct and transitive impact queries, and
   keeps unparsable files visible so agents treat static-analysis gaps as unknown.
