@@ -50,6 +50,8 @@ from kinetic_sdk.agent.execution import (
     resolve_tool_timeout,
 )
 from kinetic_sdk.agent.gating import confirmation_decision, deny_call
+from kinetic_sdk.agent.ids import attempt_id
+from kinetic_sdk.agent.journal import ExecutionJournal, JournalRecorder
 from kinetic_sdk.agent.memory_wiring import (
     clear_working_memory as _clear_working_memory_impl,
 )
@@ -87,6 +89,17 @@ from kinetic_sdk.agent.structured import (
     schema_instruction,
 )
 from kinetic_sdk.agent.stuck_detector import StuckDetector
+from kinetic_sdk.agent.task import (
+    CompletionPolicy,
+    ReplanningPolicy,
+    TaskPlan,
+    TaskPlanner,
+    TaskStatus,
+    TaskTransitionError,
+    apply_tool_step_progress,
+    create_task_plan_safe,
+    transition_task,
+)
 from kinetic_sdk.agent.verification import (
     check_structured as _check_structured_impl,
 )
@@ -312,6 +325,11 @@ class Agent:
         verification_required: bool = False,
         consecutive_tool_error_guidance: int = 3,
         effort_policy: EffortPolicy | None = None,
+        journal: ExecutionJournal | None = None,
+        task_planner: TaskPlanner | None = None,
+        completion_policy: CompletionPolicy | None = None,
+        max_completion_retries: int = 1,
+        replanning_policy: ReplanningPolicy | None = None,
     ) -> None:
         self.llm = llm
         #: Optional persistence backend. When set (and no explicit ``state``
@@ -477,6 +495,27 @@ class Agent:
         self._consecutive_tool_errors = 0
         #: Optional per-turn reasoning-effort policy (see :mod:`effort`).
         self.effort_policy = effort_policy
+        #: Optional durable execution journal (see :mod:`journal`). When set,
+        #: tool requests/completions and (opt-in) task lifecycle markers are
+        #: appended at every execution boundary; the journal is append-only,
+        #: redacted and schema-versioned.
+        self.journal = journal
+        self._journal_recorder: JournalRecorder | None = None
+        #: Per-run tool-call attempt counters (retries) for journal correlation.
+        self._tool_attempts: dict[str, int] = {}
+        #: Optional explicit task planner (see :mod:`task`). When set, a
+        #: :class:`TaskPlan` is created before the loop starts; step status and
+        #: completion validation become observable and drive ``task.*`` events.
+        self.task_planner = task_planner
+        self.task_plan: TaskPlan | None = None
+        self.replanning_policy = replanning_policy
+        #: Declarative completion rule consulted at final-answer time when a
+        #: task plan is active (opt-in; ``None`` keeps the historical rule).
+        self.completion_policy = completion_policy
+        if max_completion_retries < 0:
+            raise ValueError("max_completion_retries must be non-negative")
+        self.max_completion_retries = max_completion_retries
+        self._completion_retries_left = max_completion_retries
         #: Retries for tools explicitly declaring a transient failure.
         self.max_transient_retries = max_transient_retries
         self.transient_retry_backoff_seconds = transient_retry_backoff_seconds
@@ -679,6 +718,7 @@ class Agent:
                 self.state.metadata["plan"] = self.plan.to_prompt()
             else:
                 self.state.metadata.pop("plan", None)
+            self._setup_task_execution(user_message)
 
             self._emit(
                 "agent.run_started",
@@ -694,6 +734,7 @@ class Agent:
             )
         except PendingConfirmationError:
             # This is an intentional durable pause, not an agent failure.
+            self._journal_approval_paused()
             raise
         except Exception as exc:
             self._trigger_hooks(
@@ -705,6 +746,7 @@ class Agent:
                 ),
             )
             self._emit("agent.error", {"reason": "exception", "error": str(exc)})
+            self._finalize_task_outcome("failed")
             self.last_result = self._build_result(
                 final_text="", error=f"{type(exc).__name__}: {exc}"
             )
@@ -718,6 +760,12 @@ class Agent:
             HookContext(
                 point=HookPoint.AFTER_RUN, run_id=self._run_id, final_text=final_text
             ),
+        )
+        # A cancelled run emits ``agent.cancelled`` in the loop; reflect it in
+        # the task plan + journal so the task never shows ``completed``.
+        self._finalize_task_outcome(
+            "cancelled" if self._cancel_event.is_set() else "completed",
+            final_text,
         )
         self._emit("agent.run_finished", {"final_text": final_text, "mode": self.mode.value})
         if user_message is not None and self.memory is not None:
@@ -992,6 +1040,37 @@ class Agent:
 
             if final_answer is not None:
                 final_text = final_answer
+                if self.completion_policy is not None and self.task_plan is not None:
+                    problems = self.completion_policy.problems(
+                        self.task_plan,
+                        pending_executions=len(self._pending_remaining_calls),
+                        outstanding_approval=self._pending_confirmation is not None,
+                    )
+                    if problems:
+                        if self._completion_retries_left > 0:
+                            self._completion_retries_left -= 1
+                            self._emit(
+                                "task.completion_rejected",
+                                {
+                                    "task_id": self.task_plan.task_id,
+                                    "problems": problems,
+                                    "retries_left": self._completion_retries_left,
+                                },
+                            )
+                            self.state.add_user_message(
+                                "The task is not complete yet. Problems: "
+                                + "; ".join(problems)
+                                + ". Continue working and finish the remaining steps, "
+                                "then reply with your final answer again."
+                            )
+                            iteration += 1
+                            continue
+                        self._emit(
+                            "task.completion_failed",
+                            {"task_id": self.task_plan.task_id, "problems": problems},
+                        )
+                        self._emit("agent.error", {"reason": "completion_policy", "problems": problems})
+                        return final_text
                 if self.answer_verifier is not None:
                     accepted, feedback = self._verify_final_answer(final_answer)
                     if not accepted:
@@ -1274,6 +1353,138 @@ class Agent:
         self._emit("agent.plan_created", {"goal": plan.goal, "steps": list(plan.steps)})
         return plan
 
+    def _setup_task_execution(self, user_message: str | None) -> None:
+        """Wire the optional task plan + journal for this run (opt-in)."""
+        self._completion_retries_left = self.max_completion_retries
+        self._tool_attempts = {}
+        if self.journal is None and self.task_planner is None:
+            self.task_plan = None
+            self._journal_recorder = None
+            return
+        self._journal_recorder = (
+            JournalRecorder(self.journal, correlation_id=self._run_id or "")
+            if self.journal is not None
+            else None
+        )
+        if self.task_planner is None:
+            return
+        task = user_message or self._first_user_message() or "Continue the current task"
+        task_plan = create_task_plan_safe(self.task_planner, task, self.tool_schemas())
+        if task_plan is None:
+            self._emit("task.plan_failed", {"error": "task planner produced no plan"})
+            if self._journal_recorder is not None:
+                self._journal_recorder.task_failed("plan_failed")
+            return
+        self.task_plan = task_plan
+        if self.journal is not None:
+            self._journal_recorder = JournalRecorder(
+                self.journal,
+                correlation_id=self._run_id or "",
+                task_id=task_plan.task_id,
+            )
+            self._journal_recorder.task_created(task_plan.goal)
+            self._journal_recorder.task_plan_created(
+                task_plan.revision, [step.step_id for step in task_plan.steps]
+            )
+        self._emit(
+            "task.plan_created",
+            {
+                "task_id": task_plan.task_id,
+                "goal": task_plan.goal,
+                "revision": task_plan.revision,
+                "steps": [
+                    [step.step_id, step.title, step.status.value] for step in task_plan.steps
+                ],
+            },
+        )
+
+    def _observe_tool_for_task(self, call: ToolCall, result: ToolResult) -> None:
+        """Advance task steps + journal a completed tool call (opt-in)."""
+        if self.task_plan is not None:
+            new_plan, records = apply_tool_step_progress(
+                self.task_plan, call.name, not result.is_error
+            )
+            self.task_plan = new_plan
+            for record in records:
+                kind = record["kind"]
+                if self._journal_recorder is not None:
+                    step_id_ = record["step_id"]
+                    if kind == "step.started":
+                        self._journal_recorder.step_started(step_id_, record["title"])
+                    elif kind == "step.completed":
+                        self._journal_recorder.step_completed(step_id_)
+                    elif kind == "step.failed":
+                        self._journal_recorder.step_failed(step_id_, result.error)
+                self._emit(
+                    "task." + kind,
+                    {
+                        "task_id": self.task_plan.task_id,
+                        "step_id": record["step_id"],
+                        "title": record["title"],
+                    },
+                )
+        if self._journal_recorder is not None:
+            attempt = self._tool_attempts.get(call.id, 0)
+            self._journal_recorder.tool_completed(
+                call.name,
+                ok=not result.is_error,
+                attempt_id=attempt_id(call.id, attempt) if attempt else None,
+                tool_execution_id=call.id,
+                duration_seconds=result.duration_seconds,
+            )
+
+    def _journal_tool_requested(self, call: ToolCall) -> None:
+        """Append a tool.requested marker right before actual execution."""
+        if self._journal_recorder is None:
+            return
+        attempt = self._tool_attempts.get(call.id, 0)
+        self._journal_recorder.tool_requested(
+            call.name,
+            attempt_id=attempt_id(call.id, attempt) if attempt else None,
+            tool_execution_id=call.id,
+        )
+
+    def _journal_approval_paused(self) -> None:
+        """Record the durable confirmation pause before raising to the caller."""
+        if self._journal_recorder is None or self._pending_confirmation is None:
+            return
+        call, _arguments, decision = self._pending_confirmation
+        self._journal_recorder.approval_requested(
+            call.name,
+            reason=decision.reason or "requires confirmation",
+        )
+
+    def _finalize_task_outcome(
+        self, outcome: str, final_text: str | None = None
+    ) -> None:
+        """Transition the active task plan + journal on the run terminal path.
+
+        ``outcome`` is one of ``"completed"`` / ``"failed"`` / ``"cancelled"``.
+        A run that reaches its end with steps left uncompleted is recorded as
+        ``failed`` (never a false ``completed``).
+        """
+        if self.task_plan is not None:
+            if outcome == "completed":
+                try:
+                    self.task_plan = transition_task(
+                        self.task_plan, TaskStatus.COMPLETED, reason="run completed"
+                    )
+                except TaskTransitionError:
+                    self.task_plan = transition_task(
+                        self.task_plan, TaskStatus.FAILED, reason="steps incomplete at run end"
+                    )
+                    outcome = "failed"
+            else:
+                target = TaskStatus.CANCELLED if outcome == "cancelled" else TaskStatus.FAILED
+                self.task_plan = transition_task(self.task_plan, target, reason=outcome)
+        if self._journal_recorder is not None:
+            if outcome == "completed":
+                self._journal_recorder.task_completed(final_text)
+            elif outcome == "cancelled":
+                self._journal_recorder.task_cancelled()
+            else:
+                self._journal_recorder.task_failed(outcome)
+
     def _verify_final_answer(self, answer: str) -> tuple[bool, str]:
         """Run the optional verifier, failing closed for an invalid verdict.
 
@@ -1484,6 +1695,7 @@ class Agent:
             executor = self._get_executor()
             futures = {}
             for i, call, tool, arguments in pending:
+                self._journal_tool_requested(call)
                 future = self._submit_timed_tool(executor, tool, arguments)
                 if future is None:
                     executed[i] = ToolResult(error="tool execution capacity exhausted")
@@ -1568,6 +1780,7 @@ class Agent:
         return future
 
     def _emit_tool_call_finished(self, call: ToolCall, result: ToolResult) -> None:
+        self._observe_tool_for_task(call, result)
         self._emit(
             "agent.tool_call_finished",
             {
@@ -1622,6 +1835,7 @@ class Agent:
         if early is not None:
             return early
         assert tool is not None  # guaranteed by _prepare_call's contract
+        self._journal_tool_requested(call)
         result = self._run_tool(tool, arguments)
         result = self._retry_transient_tool(call, tool, arguments, result)
         self._finalize_call(call, arguments, result)
@@ -1646,6 +1860,8 @@ class Agent:
             )
             if delay:
                 time.sleep(delay)
+            self._tool_attempts[call.id] = retries
+            self._journal_tool_requested(call)
             result = self._run_tool(tool, arguments)
         return result
 
@@ -1921,4 +2137,8 @@ class Agent:
             return
         if self._run_id is not None:
             payload = {**payload, "run_id": self._run_id}
+        # Cross-module task correlation (M5): while a task plan is active every
+        # event carries its stable task_id so observability can group by task.
+        if self.task_plan is not None and "task_id" not in payload:
+            payload = {**payload, "task_id": self.task_plan.task_id}
         self.event_bus.publish(Event(type=event_type, payload=payload, source="agent"))

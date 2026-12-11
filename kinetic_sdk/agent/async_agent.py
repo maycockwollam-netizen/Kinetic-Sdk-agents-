@@ -59,6 +59,7 @@ from kinetic_sdk.agent.checkpoint import (
     trim_resolved_call,
 )
 from kinetic_sdk.agent.classifier import TaskClassifier
+from kinetic_sdk.agent.effort import Effort, EffortContext, EffortPolicy
 from kinetic_sdk.agent.execution import (
     circuit_is_open,
     enforce_parallel_thread_safety,
@@ -67,6 +68,8 @@ from kinetic_sdk.agent.execution import (
     resolve_tool_timeout,
 )
 from kinetic_sdk.agent.gating import confirmation_decision, deny_call
+from kinetic_sdk.agent.ids import attempt_id
+from kinetic_sdk.agent.journal import ExecutionJournal, JournalRecorder
 from kinetic_sdk.agent.memory_wiring import (
     clear_working_memory as _clear_working_memory_impl,
 )
@@ -104,6 +107,17 @@ from kinetic_sdk.agent.structured import (
     schema_instruction,
 )
 from kinetic_sdk.agent.stuck_detector import StuckDetector
+from kinetic_sdk.agent.task import (
+    CompletionPolicy,
+    ReplanningPolicy,
+    TaskPlan,
+    TaskPlanner,
+    TaskStatus,
+    TaskTransitionError,
+    apply_tool_step_progress,
+    create_task_plan_safe,
+    transition_task,
+)
 from kinetic_sdk.agent.verification import (
     check_structured as _check_structured_impl,
 )
@@ -254,6 +268,12 @@ class AsyncAgent:
         max_transient_retries: int = 2,
         transient_retry_backoff_seconds: float = 0.25,
         injection_guard: InjectionGuard | bool | None = None,
+        effort_policy: EffortPolicy | None = None,
+        journal: ExecutionJournal | None = None,
+        task_planner: TaskPlanner | None = None,
+        completion_policy: CompletionPolicy | None = None,
+        max_completion_retries: int = 1,
+        replanning_policy: ReplanningPolicy | None = None,
     ) -> None:
         if isinstance(llm, AsyncLLMClient):
             self.llm: AsyncLLMClient = llm
@@ -439,6 +459,21 @@ class AsyncAgent:
         self.injection_guard: InjectionGuard | None = (
             None if injection_guard is False else injection_guard if isinstance(injection_guard, InjectionGuard) else InjectionGuard()
         )
+        #: Optional per-turn reasoning-effort policy (mirrors the sync agent).
+        self.effort_policy = effort_policy
+        #: Optional durable execution journal (see :mod:`journal`).
+        self.journal = journal
+        self._journal_recorder: JournalRecorder | None = None
+        self._tool_attempts: dict[str, int] = {}
+        #: Optional explicit task planner (see :mod:`task`).
+        self.task_planner = task_planner
+        self.task_plan: TaskPlan | None = None
+        self.replanning_policy = replanning_policy
+        self.completion_policy = completion_policy
+        if max_completion_retries < 0:
+            raise ValueError("max_completion_retries must be non-negative")
+        self.max_completion_retries = max_completion_retries
+        self._completion_retries_left = max_completion_retries
 
         tool_list = list(tools or [])
         self._tools: dict[str, Tool] = {}
@@ -606,6 +641,7 @@ class AsyncAgent:
                 self.state.metadata["plan"] = self.plan.to_prompt()
             else:
                 self.state.metadata.pop("plan", None)
+            await self._setup_task_execution(user_message)
             await self._emit(
                 "agent.run_started",
                 {"mode": self.mode.value, "tools": list(self._tools), "max_iterations": self.max_iterations},
@@ -619,6 +655,8 @@ class AsyncAgent:
                 structured_retries=structured_retries,
             )
         except PendingConfirmationError:
+            # This is an intentional durable pause, not an agent failure.
+            self._journal_approval_paused()
             raise
         except Exception as exc:
             await self._trigger_hooks(
@@ -630,6 +668,7 @@ class AsyncAgent:
                 ),
             )
             await self._emit("agent.error", {"reason": "exception", "error": str(exc)})
+            self._finalize_task_outcome("failed")
             if self.memory is not None:
                 await self._clear_working_memory()
             self.last_result = self._build_result(
@@ -643,6 +682,10 @@ class AsyncAgent:
             HookContext(
                 point=HookPoint.AFTER_RUN, run_id=self._run_id, final_text=final_text
             ),
+        )
+        self._finalize_task_outcome(
+            "cancelled" if self._cancel_event.is_set() else "completed",
+            final_text,
         )
         await self._emit("agent.run_finished", {"final_text": final_text, "mode": self.mode.value})
         if user_message is not None and self.memory is not None:
@@ -792,6 +835,7 @@ class AsyncAgent:
         final_text = ""
         iteration = 0
         escalated = False
+        last_had_tool_calls = False
         retries_left = (
             DEFAULT_STRUCTURED_RETRIES if structured_retries is None else structured_retries
         )
@@ -835,8 +879,16 @@ class AsyncAgent:
                     else _REFLECTION_INSTRUCTION
                 )
                 await self._emit("agent.reflection_prompted", {})
+            effort: Effort | None = None
+            if self.effort_policy is not None:
+                effort = self.effort_policy.effort_for(
+                    EffortContext(
+                        iteration=iteration,
+                        previous_had_tool_calls=last_had_tool_calls,
+                    )
+                )
             response = await self._call_llm(
-                stream=stream, system_append=system_append
+                stream=stream, system_append=system_append, effort=effort
             )
             await self._trigger_hooks(
                 HookPoint.AFTER_LLM_CALL,
@@ -897,6 +949,37 @@ class AsyncAgent:
 
             if final_answer is not None:
                 final_text = final_answer
+                if self.completion_policy is not None and self.task_plan is not None:
+                    problems = self.completion_policy.problems(
+                        self.task_plan,
+                        pending_executions=len(self._pending_remaining_calls),
+                        outstanding_approval=self._pending_confirmation is not None,
+                    )
+                    if problems:
+                        if self._completion_retries_left > 0:
+                            self._completion_retries_left -= 1
+                            await self._emit(
+                                "task.completion_rejected",
+                                {
+                                    "task_id": self.task_plan.task_id,
+                                    "problems": problems,
+                                    "retries_left": self._completion_retries_left,
+                                },
+                            )
+                            self.state.add_user_message(
+                                "The task is not complete yet. Problems: "
+                                + "; ".join(problems)
+                                + ". Continue working and finish the remaining steps, "
+                                "then reply with your final answer again."
+                            )
+                            iteration += 1
+                            continue
+                        await self._emit(
+                            "task.completion_failed",
+                            {"task_id": self.task_plan.task_id, "problems": problems},
+                        )
+                        await self._emit("agent.error", {"reason": "completion_policy", "problems": problems})
+                        return final_text
                 if self.answer_verifier is not None:
                     accepted, feedback = await self._verify_final_answer(final_answer)
                     if not accepted:
@@ -924,6 +1007,7 @@ class AsyncAgent:
                 break
 
             any_error = await self._execute_tool_calls(response.tool_calls)
+            last_had_tool_calls = bool(response.tool_calls)
             self._pending_reflection = any_error
             await self._maybe_inject_tool_error_guidance(any_error)
             await self._persist_state()
@@ -1050,7 +1134,10 @@ class AsyncAgent:
         )
 
     async def _call_llm(
-        self, stream: bool = False, system_append: str | None = None
+        self,
+        stream: bool = False,
+        system_append: str | None = None,
+        effort: Effort | None = None,
     ) -> LLMResponse:
         """Ask the LLM for the next turn using the current history + tools.
 
@@ -1060,6 +1147,10 @@ class AsyncAgent:
         event is returned, so the rest of the loop (tool calling,
         escalation) works unchanged. A client that does not implement
         streaming falls back to a plain ``chat`` call.
+
+        ``effort`` (from :mod:`kinetic_sdk.agent.effort`) is forwarded as the
+        ``reasoning_effort`` request option only when the model supports it —
+        mirrors the sync agent (no extra parameter for unsupporting backends).
         """
         if self.validate_context:
             await self._check_context_integrity()
@@ -1069,13 +1160,20 @@ class AsyncAgent:
         if assembly_stats["summary"] or assembly_stats["memory"]:
             await self._emit("context.assembled", assembly_stats)
         tools = self.tool_schemas() or None
+        extra_kwargs: dict[str, Any] = {}
+        if effort is not None and self._supports_effort():
+            extra_kwargs["reasoning_effort"] = effort.value
         if not stream:
-            response = await self.llm.chat(messages=messages, tools=tools, system=system)
+            response = await self.llm.chat(
+                messages=messages, tools=tools, system=system, **extra_kwargs
+            )
             await self._record_usage(response)
             return response
         try:
             final: LLMResponse | None = None
-            async for event in self.llm.chat_stream(messages=messages, tools=tools, system=system):
+            async for event in self.llm.chat_stream(
+                messages=messages, tools=tools, system=system, **extra_kwargs
+            ):
                 if event.type == "text" and isinstance(event.delta, str):
                     await self._emit("agent.text_delta", {"delta": event.delta})
                 elif event.type == "done" and isinstance(event.delta, LLMResponse):
@@ -1085,7 +1183,9 @@ class AsyncAgent:
                 "%s does not support streaming; falling back to chat()",
                 type(self.llm).__name__,
             )
-            response = await self.llm.chat(messages=messages, tools=tools, system=system)
+            response = await self.llm.chat(
+                messages=messages, tools=tools, system=system, **extra_kwargs
+            )
             await self._record_usage(response)
             return response
         if final is None:
@@ -1151,6 +1251,143 @@ class AsyncAgent:
             return None
         await self._emit("agent.plan_created", {"goal": plan.goal, "steps": list(plan.steps)})
         return plan
+
+    async def _setup_task_execution(self, user_message: str | None) -> None:
+        """Wire the optional task plan + journal for this run (opt-in)."""
+        self._completion_retries_left = self.max_completion_retries
+        self._tool_attempts = {}
+        if self.journal is None and self.task_planner is None:
+            self.task_plan = None
+            self._journal_recorder = None
+            return
+        self._journal_recorder = (
+            JournalRecorder(self.journal, correlation_id=self._run_id or "")
+            if self.journal is not None
+            else None
+        )
+        if self.task_planner is None:
+            return
+        task = user_message or self._first_user_message() or "Continue the current task"
+        task_plan = await asyncio.to_thread(
+            create_task_plan_safe, self.task_planner, task, self.tool_schemas()
+        )
+        if task_plan is None:
+            await self._emit("task.plan_failed", {"error": "task planner produced no plan"})
+            if self._journal_recorder is not None:
+                self._journal_recorder.task_failed("plan_failed")
+            return
+        self.task_plan = task_plan
+        if self.journal is not None:
+            self._journal_recorder = JournalRecorder(
+                self.journal,
+                correlation_id=self._run_id or "",
+                task_id=task_plan.task_id,
+            )
+            self._journal_recorder.task_created(task_plan.goal)
+            self._journal_recorder.task_plan_created(
+                task_plan.revision, [step.step_id for step in task_plan.steps]
+            )
+        await self._emit(
+            "task.plan_created",
+            {
+                "task_id": task_plan.task_id,
+                "goal": task_plan.goal,
+                "revision": task_plan.revision,
+                "steps": [
+                    [step.step_id, step.title, step.status.value] for step in task_plan.steps
+                ],
+            },
+        )
+
+    async def _observe_tool_for_task(self, call: ToolCall, result: ToolResult) -> None:
+        """Advance task steps + journal a completed tool call (opt-in)."""
+        if self.task_plan is not None:
+            new_plan, records = apply_tool_step_progress(
+                self.task_plan, call.name, not result.is_error
+            )
+            self.task_plan = new_plan
+            for record in records:
+                kind = record["kind"]
+                if self._journal_recorder is not None:
+                    step_id_ = record["step_id"]
+                    if kind == "step.started":
+                        self._journal_recorder.step_started(step_id_, record["title"])
+                    elif kind == "step.completed":
+                        self._journal_recorder.step_completed(step_id_)
+                    elif kind == "step.failed":
+                        self._journal_recorder.step_failed(step_id_, result.error)
+                await self._emit(
+                    "task." + kind,
+                    {
+                        "task_id": self.task_plan.task_id,
+                        "step_id": record["step_id"],
+                        "title": record["title"],
+                    },
+                )
+        if self._journal_recorder is not None:
+            attempt = self._tool_attempts.get(call.id, 0)
+            self._journal_recorder.tool_completed(
+                call.name,
+                ok=not result.is_error,
+                attempt_id=attempt_id(call.id, attempt) if attempt else None,
+                tool_execution_id=call.id,
+                duration_seconds=result.duration_seconds,
+            )
+
+    def _journal_tool_requested(self, call: ToolCall) -> None:
+        """Append a tool.requested marker right before actual execution."""
+        if self._journal_recorder is None:
+            return
+        attempt = self._tool_attempts.get(call.id, 0)
+        self._journal_recorder.tool_requested(
+            call.name,
+            attempt_id=attempt_id(call.id, attempt) if attempt else None,
+            tool_execution_id=call.id,
+        )
+
+    def _journal_approval_paused(self) -> None:
+        """Record the durable confirmation pause before raising to the caller."""
+        if self._journal_recorder is None or self._pending_confirmation is None:
+            return
+        call, _arguments, decision = self._pending_confirmation
+        self._journal_recorder.approval_requested(
+            call.name, reason=decision.reason or "requires confirmation"
+        )
+
+    def _finalize_task_outcome(
+        self, outcome: str, final_text: str | None = None
+    ) -> None:
+        """Transition the active task plan + journal on the run terminal path."""
+        if self.task_plan is not None:
+            if outcome == "completed":
+                try:
+                    self.task_plan = transition_task(
+                        self.task_plan, TaskStatus.COMPLETED, reason="run completed"
+                    )
+                except TaskTransitionError:
+                    self.task_plan = transition_task(
+                        self.task_plan, TaskStatus.FAILED,
+                        reason="steps incomplete at run end",
+                    )
+                    outcome = "failed"
+            else:
+                target = TaskStatus.CANCELLED if outcome == "cancelled" else TaskStatus.FAILED
+                self.task_plan = transition_task(self.task_plan, target, reason=outcome)
+        if self._journal_recorder is not None:
+            if outcome == "completed":
+                self._journal_recorder.task_completed(final_text)
+            elif outcome == "cancelled":
+                self._journal_recorder.task_cancelled()
+            else:
+                self._journal_recorder.task_failed(outcome)
+
+    def _supports_effort(self) -> bool:
+        """Whether the bound client takes a per-request ``reasoning_effort``.
+
+        Mirrors the sync agent: conservative, OpenAI-style model strings only.
+        """
+        model = str(getattr(self.llm, "model", "") or "").lower()
+        return "openai" in model or "gpt" in model
 
     async def _verify_final_answer(self, answer: str) -> tuple[bool, str]:
         """Run the synchronous verifier in a worker thread, respecting verifier_fail_closed."""
@@ -1353,6 +1590,7 @@ class AsyncAgent:
             for i, call, tool, arguments in pending:
                 executed_args[i] = arguments
                 if self._tool_slots.acquire(blocking=False):
+                    self._journal_tool_requested(call)
                     to_run.append((i, call, tool, arguments))
                 else:
                     executed[i] = ToolResult(error="tool execution capacity exhausted")
@@ -1408,6 +1646,7 @@ class AsyncAgent:
         if early is not None:
             return early
         assert tool is not None  # guaranteed by _prepare_call's contract
+        self._journal_tool_requested(call)
         try:
             result = await self._run_tool(tool, arguments)
         except Exception as exc:  # noqa: BLE001 - surface as tool error
@@ -1562,6 +1801,8 @@ class AsyncAgent:
             )
             if delay:
                 await asyncio.sleep(delay)
+            self._tool_attempts[call.id] = retries
+            self._journal_tool_requested(call)
             result = await self._run_tool(tool, arguments)
         return result
 
@@ -1670,6 +1911,7 @@ class AsyncAgent:
         await self._persist_state()
 
     async def _emit_tool_call_finished(self, call: ToolCall, result: ToolResult) -> None:
+        await self._observe_tool_for_task(call, result)
         await self._emit(
             "agent.tool_call_finished",
             {
@@ -1712,6 +1954,10 @@ class AsyncAgent:
             return
         if self._run_id is not None:
             payload = {**payload, "run_id": self._run_id}
+        # Cross-module task correlation (M5): while a task plan is active every
+        # event carries its stable task_id so observability can group by task.
+        if self.task_plan is not None and "task_id" not in payload:
+            payload = {**payload, "task_id": self.task_plan.task_id}
         await self.event_bus.publish_async(
             Event(type=event_type, payload=payload, source="agent")
         )
