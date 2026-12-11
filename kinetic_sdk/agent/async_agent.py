@@ -75,6 +75,11 @@ from kinetic_sdk.agent.execution_idempotency import (
 )
 from kinetic_sdk.agent.gating import confirmation_decision, deny_call
 from kinetic_sdk.agent.ids import attempt_id, new_tool_execution_id
+from kinetic_sdk.agent.intelligence.context import IntelligenceContext
+from kinetic_sdk.agent.intelligence.orchestration import (
+    IntelligenceOrchestrator,
+    intelligence_goal_brief,
+)
 from kinetic_sdk.agent.journal import ExecutionJournal, JournalRecorder
 from kinetic_sdk.agent.memory_wiring import (
     clear_working_memory as _clear_working_memory_impl,
@@ -284,6 +289,7 @@ class AsyncAgent:
         checkpoint_store: CheckpointStore | None = None,
         session_id: str = "",
         tool_execution_registry: ToolExecutionRegistry | None = None,
+        intelligence: IntelligenceOrchestrator | None = None,
     ) -> None:
         if isinstance(llm, AsyncLLMClient):
             self.llm: AsyncLLMClient = llm
@@ -479,6 +485,9 @@ class AsyncAgent:
         self.checkpoint_store = checkpoint_store
         self.session_id = session_id
         self.tool_execution_registry = tool_execution_registry
+        self.intelligence = intelligence
+        self.intelligence_result: Any | None = None
+        self._intelligence_brief = ""
         self._restored_plan: TaskPlan | None = None
         self._tool_attempts: dict[str, int] = {}
         #: Optional explicit task planner (see :mod:`task`).
@@ -630,6 +639,27 @@ class AsyncAgent:
         self._active_output_schema = (
             output_schema if output_schema is not None and can_use_output_tool(output_schema) else None
         )
+        # Goal-understanding / strategy seed (opt-in intelligence engine).
+        if (
+            self.intelligence is not None
+            and user_message is not None
+            and not resuming
+        ):
+            self.intelligence_result = self.intelligence.run(
+                IntelligenceContext(task_id=self.session_id or str(self._run_id or ""), session_id=self.session_id),
+                task=user_message,
+                tools=self.tool_schemas(),
+            )
+            brief = intelligence_goal_brief(self.intelligence_result)
+            self._intelligence_brief = brief
+            if brief:
+                await self._emit(
+                    "agent.intelligence_prepared",
+                    {"run_id": self._run_id, "brief": brief},
+                )
+        else:
+            self.intelligence_result = None
+            self._intelligence_brief = ""
         composed = user_message
         if output_schema is not None:
             instruction = schema_instruction(output_schema)
@@ -637,6 +667,8 @@ class AsyncAgent:
                 instruction += "\n\n" + output_tool_instruction()
             composed = (user_message or "") + "\n\n" + instruction
         if composed is not None:
+            if self._intelligence_brief:
+                composed = f"[Goal understanding]\n{self._intelligence_brief}\n\n" + composed
             self.state.add_user_message(composed)
 
         if not resuming:
