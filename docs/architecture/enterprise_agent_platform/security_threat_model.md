@@ -1,0 +1,1 @@
+# Threats: unauthorized tool execution, privilege escalation, cross-tenant, untrusted messages, credential exposure, replay, stale ownership, unsafe delegation, policy misconfig; each with mitigation + residual risk (documented).

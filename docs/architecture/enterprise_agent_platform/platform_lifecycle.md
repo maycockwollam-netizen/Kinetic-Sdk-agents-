@@ -1,0 +1,1 @@
+# initialize -> start -> (health/diagnostics) -> drain -> shutdown/close; deterministic + idempotent; partial-init safe.

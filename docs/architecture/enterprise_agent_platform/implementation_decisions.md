@@ -1,0 +1,1 @@
+# Reuse permission/approval/governance/MCP/observability; advisory/typed; single platform layer (not a second Agent Core).

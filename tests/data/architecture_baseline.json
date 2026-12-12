@@ -382,6 +382,17 @@
       "TaskState",
       "new_phase_run_id"
     ],
+    "agent.enterprise_security": [
+      "AuditRecord",
+      "AuthorizationResult",
+      "Decision",
+      "DenyByDefaultPolicy",
+      "EnterpriseSecurity",
+      "IdentityKind",
+      "Principal",
+      "SecurityContext",
+      "TenantScoped"
+    ],
     "agent.execution_excellence": [
       "AdaptationDecision",
       "AdaptationStatus",
@@ -416,6 +427,15 @@
       "new_exec_run_id",
       "preservation_invariants",
       "schema_criteria"
+    ],
+    "agent.integrations": [
+      "A2AAdapter",
+      "A2AMessage",
+      "ExternalValidation",
+      "IntegrationRegistry",
+      "MCPAdapter",
+      "ProtocolAdapter",
+      "validate_external"
     ],
     "agent.intelligence": [
       "ApprovalClass",
@@ -532,6 +552,15 @@
       "make_fence_token",
       "validate_envelope"
     ],
+    "agent.operations": [
+      "Alerting",
+      "DiagnosticsReport",
+      "HealthState",
+      "Healthcheck",
+      "Metrics",
+      "OperationalControl",
+      "Operations"
+    ],
     "agent.planning_engine": [
       "AdvancedPlanner",
       "ConstraintEvaluation",
@@ -569,6 +598,13 @@
       "VerificationSeverity",
       "flatten_to_plan",
       "plan_id"
+    ],
+    "agent.platform": [
+      "AgentPlatform",
+      "PlatformConfig",
+      "PlatformLifecycle",
+      "PlatformProfile",
+      "validate_platform_config"
     ],
     "ask_user": [
       "AskUserTool"

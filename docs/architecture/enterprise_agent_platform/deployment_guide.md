@@ -1,0 +1,1 @@
+# Supported modes: local dev, single-process, single-host multi-agent/worker; cross-host DISTRIBUTED NOT SUPPORTED (documented). No Kubernetes claim.

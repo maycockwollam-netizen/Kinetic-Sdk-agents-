@@ -1,0 +1,1 @@
+# Operations: bounded Metrics, health contract, diagnostics (redacted), alerting (in-memory). Reuses existing Observability for events/traces.

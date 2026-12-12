@@ -1,0 +1,1 @@
+# KINETIC Enterprise Agent Platform — Phase 3 (#207-#210). Four engines under `kinetic_sdk/agent/{enterprise_security, operations, integrations, platform}/`, assembled by AgentPlatform.

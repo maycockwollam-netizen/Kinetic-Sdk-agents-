@@ -1,0 +1,1 @@
+# NOT BENCHMARKED (no live distributed workload). Pure/deterministic decision logic; metrics bounded.

@@ -1,0 +1,1 @@
+# MCP wrapper: permission-checked invoke over the existing MCP surface (tools:list/call, resources:list); host wires real MCP client.

@@ -1,0 +1,1 @@
+# TenantScoped resource ownership guard (documented: only as strong as the backend enforces; un-scoped resources accessible).
