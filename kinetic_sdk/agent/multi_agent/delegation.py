@@ -9,6 +9,8 @@ authority than the parent policy permits.
 
 from __future__ import annotations
 
+import threading
+from collections import deque
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any
@@ -70,12 +72,27 @@ class AssignmentResult:
 
 
 class DelegationCoordinator:
-    """Tracks delegation, enforces policy, aggregates results."""
+    """Tracks delegation, enforces policy, aggregates results.
 
-    def __init__(self, policy: DelegationPolicy | None = None) -> None:
+    Retention is BOUNDED: ``max_tracked`` caps both the live task map and the
+    history ring. When the live map overflows, the OLDEST terminal tasks
+    (completed / failed / timed-out / cancelled) are evicted first — active
+    tasks are never silently dropped — and a ``dropped`` counter keeps the
+    eviction observable. Appends are thread-safe.
+    """
+
+    DEFAULT_MAX_TRACKED = 2000
+
+    def __init__(self, policy: DelegationPolicy | None = None, *,
+                 max_tracked: int = DEFAULT_MAX_TRACKED) -> None:
+        if max_tracked <= 0:
+            raise ValueError("max_tracked must be positive")
         self.policy = policy or DelegationPolicy()
+        self._max_tracked = max_tracked
         self._tasks: dict[str, DelegatedTask] = {}
-        self._history: list[DelegatedTask] = []
+        self._history: deque[DelegatedTask] = deque(maxlen=max_tracked)
+        self._dropped = 0
+        self._lock = threading.Lock()
 
     def assign(
         self, task_id: str, *, parent: str, child: str, requirement: str, depth: int,
@@ -98,8 +115,7 @@ class DelegationCoordinator:
         task = DelegatedTask(task_id=task_id, parent_agent=parent, child_agent=child,
                              requirement=requirement, depth=depth, correlation_id=correlation_id,
                              state=DelegationState.RUNNING)
-        self._tasks[task_id] = task
-        self._history.append(task)
+        self._store(task)
         return AssignmentResult(True, task_id, child, "delegated")
 
     def has_cycle(self, task_id: str, child: str, parent_map: dict[str, str]) -> bool:
@@ -121,26 +137,54 @@ class DelegationCoordinator:
         task = DelegatedTask(task_id=task_id, parent_agent=parent, child_agent=child,
                              requirement=requirement, depth=depth,
                              correlation_id=correlation_id, state=state)
-        self._tasks[task_id] = task
-        self._history.append(task)
+        self._store(task)
         return task
 
     def mark(self, task_id: str, state: DelegationState) -> None:
-        if task_id in self._tasks:
-            self._tasks[task_id] = DelegatedTask(self._tasks[task_id].task_id,
-                                                 self._tasks[task_id].parent_agent,
-                                                 self._tasks[task_id].child_agent,
-                                                 self._tasks[task_id].requirement,
-                                                 self._tasks[task_id].depth,
-                                                 self._tasks[task_id].correlation_id,
-                                                 self._tasks[task_id].assigned_at, state)
+        with self._lock:
+            cur = self._tasks.get(task_id)
+            if cur is None:
+                return
+            self._tasks[task_id] = DelegatedTask(cur.task_id, cur.parent_agent, cur.child_agent,
+                                                 cur.requirement, cur.depth, cur.correlation_id,
+                                                 cur.assigned_at, state)
+            self._prune_locked()
+
+    def _store(self, task: DelegatedTask) -> None:
+        with self._lock:
+            self._tasks[task.task_id] = task
+            self._history.append(task)
+            self._prune_locked()
+
+    def _prune_locked(self) -> None:
+        """Evict oldest terminal tasks when the live map exceeds ``max_tracked``."""
+        terminal = {DelegationState.COMPLETED, DelegationState.FAILED,
+                    DelegationState.TIMED_OUT, DelegationState.CANCELLED}
+        while len(self._tasks) > self._max_tracked:
+            oldest_terminal: tuple[str, DelegatedTask] | None = None
+            for tid, task in self._tasks.items():
+                if task.state in terminal and (oldest_terminal is None
+                                               or task.assigned_at < oldest_terminal[1].assigned_at):
+                    oldest_terminal = (tid, task)
+            if oldest_terminal is None:
+                break  # only active tasks remain; never evict those
+            del self._tasks[oldest_terminal[0]]
+            self._dropped += 1
 
     @property
     def tasks(self) -> tuple[DelegatedTask, ...]:
-        return tuple(self._history)
+        with self._lock:
+            return tuple(self._history)
+
+    @property
+    def dropped(self) -> int:
+        """Count of delegation records evicted because the retention bound was hit."""
+        with self._lock:
+            return self._dropped
 
     def aggregate(self) -> UnionResult:
-        states = [t.state for t in self._tasks.values()]
+        with self._lock:
+            states = [t.state for t in self._tasks.values()]
         if not states:
             return UnionResult.NOT_EVALUATED
         if any(s is DelegationState.FAILED for s in states):

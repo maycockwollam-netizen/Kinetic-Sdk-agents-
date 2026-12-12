@@ -36,23 +36,43 @@ class Metrics:
 
     The number of distinct metric names is capped at ``max_names``. Counting a
     NEW name beyond that bound is rejected (never silently growing memory, and
-    never silently dropping an existing metric); the rejection is exposed via
-    :meth:`rejected_names` so operators can observe it.
+    never silently dropping an existing metric). Rejection tracking is ITSELF
+    bounded:
+
+    * only ``max_rejected_names`` distinct names are retained for inspection
+      (oldest-first ring, so observability never grows without limit), and
+    * a monotonic ``rejected_total`` counter records every single rejection,
+      so aggregate lossless visibility is preserved even when the ring
+      overflows.
     """
 
-    def __init__(self, max_names: int = 1024) -> None:
+    DEFAULT_MAX_REJECTED_NAMES = 1024
+
+    def __init__(self, max_names: int = 1024, *,
+                 max_rejected_names: int = DEFAULT_MAX_REJECTED_NAMES) -> None:
         if max_names <= 0:
             raise ValueError("max_names must be positive")
+        if max_rejected_names <= 0:
+            raise ValueError("max_rejected_names must be positive")
         self._max_names = max_names
+        self._max_rejected_names = max_rejected_names
         self._counters: dict[str, int] = {}
-        #: Names rejected because the cardinality bound had been hit (kept so a
-        #: rejected metric is observable instead of silently lost).
-        self._rejected: set[str] = set()
+        #: Rejected metric names, kept as a bounded ring (not a set) so
+        #: thousands of unique rejected names cannot grow memory without limit.
+        #: A name may recur in the ring; :meth:`rejected_names` returns the
+        #: distinct names currently retained. The monotonic ``rejected_total``
+        #: counter keeps lossless aggregate visibility when the ring overflows.
+        self._rejected: deque[str] = deque(maxlen=max_rejected_names)
+        self._rejected_total = 0
         self._lock = threading.Lock()
 
     @property
     def max_names(self) -> int:
         return self._max_names
+
+    @property
+    def max_rejected_names(self) -> int:
+        return self._max_rejected_names
 
     def count(self, name: str, delta: int = 1) -> bool:
         """Increment *name*; returns False when the new metric was rejected.
@@ -62,15 +82,21 @@ class Metrics:
         """
         with self._lock:
             if name not in self._counters and len(self._counters) >= self._max_names:
-                self._rejected.add(name)
+                self._rejected_total += 1
+                self._rejected.append(name)
                 return False
             self._counters[name] = self._counters.get(name, 0) + delta
             return True
 
     def rejected_names(self) -> tuple[str, ...]:
-        """Metric names rejected because the cardinality bound had been hit."""
+        """Distinct names rejected (bounded; a subset when the ring overflowed)."""
         with self._lock:
             return tuple(sorted(self._rejected))
+
+    def rejected_total(self) -> int:
+        """Total rejection events seen (lossless, unlike :meth:`rejected_names`)."""
+        with self._lock:
+            return self._rejected_total
 
     def snapshot(self) -> dict[str, int]:
         with self._lock:

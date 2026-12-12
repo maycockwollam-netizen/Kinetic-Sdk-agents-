@@ -28,13 +28,42 @@ class TaskState:
 
 
 class TaskManagement:
-    """Prioritises, tracks progress, detects stale/blocked tasks. Never executes."""
+    """Prioritises, tracks progress, detects stale/blocked tasks. Never executes.
 
-    def __init__(self) -> None:
+    The task map is STRICTLY BOUNDED (``max_tasks``): when full, the
+    lowest-priority DONE task (progress 1.0) is evicted first; if only active
+    tasks remain, the lowest-priority active task is evicted. Every eviction is
+    counted via ``dropped`` — nothing is ever silently dropped.
+    """
+
+    DEFAULT_MAX_TASKS = 2000
+
+    def __init__(self, max_tasks: int = DEFAULT_MAX_TASKS) -> None:
+        if max_tasks <= 0:
+            raise ValueError("max_tasks must be positive")
+        self._max_tasks = max_tasks
         self._tasks: dict[str, TaskState] = {}
+        self._dropped = 0
 
     def upsert(self, state: TaskState) -> None:
+        if state.task_id not in self._tasks and len(self._tasks) >= self._max_tasks:
+            self._evict_locked()
         self._tasks[state.task_id] = state
+
+    def _evict_locked(self) -> None:
+        terminal = [(tid, st) for tid, st in self._tasks.items() if st.progress >= 1.0]
+        if terminal:
+            # Deterministic: evict the lowest-priority DONE task first.
+            terminal.sort(key=lambda p: (_prio(p[1].priority), p[0]), reverse=False)
+            del self._tasks[terminal[0][0]]
+            self._dropped += 1
+            return
+        # Only active tasks remain: evict the lowest-priority one so the map
+        # stays strictly bounded (counted via ``dropped``, never silent).
+        items = sorted(self._tasks.items(),
+                       key=lambda p: (_prio(p[1].priority), p[0]), reverse=False)
+        del self._tasks[items[0][0]]
+        self._dropped += 1
 
     def prioritize(self) -> list[str]:
         order = sorted(
@@ -56,6 +85,11 @@ class TaskManagement:
 
     def cancel(self, task_id: str) -> bool:
         return self._tasks.pop(task_id, None) is not None
+
+    @property
+    def dropped(self) -> int:
+        """Count of completed tasks evicted because the task map was at capacity."""
+        return self._dropped
 
     def stale_tasks(self, now: float, threshold_s: float) -> list[str]:
         return [tid for tid, st in self._tasks.items() if st.stale]

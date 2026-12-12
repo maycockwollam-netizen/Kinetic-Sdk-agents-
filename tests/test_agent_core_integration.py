@@ -496,7 +496,15 @@ def test_platform_create_agent_propagates_security():
     )
     assert a.security is sec
     assert a.security_context is ctx
+    # The enterprise profile FAILS CLOSED by default (tenant + known resource +
+    # known principal are required) and associates the agent's own tools with
+    # its principal tenant so they are usable out of the box.
+    assert a.security_require_tenant is True
+    assert a.security_require_known_resource is True
+    assert a.security_require_known_principal is True
     assert a.run("do work") == "done"
+    assert [r.decision for r in sec.audit_log()].count("allow") >= 1  # tool really executed
+    assert sec.tenants.tenant_of("work") == "t1"
 
 
 # -------------------------------------------------------------- MCP / A2A
@@ -504,12 +512,12 @@ def test_platform_create_agent_propagates_security():
 
 def test_mcp_adapter_fails_closed_without_runtime():
     a = MCPAdapter()
-    res = a.invoke("x", {}, allowed=True)
+    res = a.invoke("x", {})
     assert res["ok"] is False and res["error_type"] == "not_configured"
 
 
 def test_a2a_inbox_bounded_backpressure():
-    a = A2AAdapter(max_inbox=2)
+    a = A2AAdapter(max_inbox=2, authorizer=lambda peer, task: True)
     a.register_peer("p1", {})
     assert a.submit("p1", {"t": 1})["status"] == "accepted"
     assert a.submit("p1", {"t": 2})["status"] == "accepted"
@@ -523,7 +531,13 @@ def test_a2a_inbox_authorization_at_boundary():
     a.register_peer("p1", {})
     a.authorizer = lambda peer, task: False
     assert a.submit("p1", {})["status"] == "error"
-    assert a.submit("p1", {}, authorized=True)["status"] == "accepted"
+    # No caller-provided ``authorized=True`` can bypass the authorizer: the
+    # same submit must STILL be denied (the old bypass path is gone).
+    assert a.submit("p1", {})["status"] == "error"
+    # Missing authorizer (no trust decision) -> DEFAULT DENY.
+    a2 = A2AAdapter()
+    a2.register_peer("p1", {})
+    assert a2.submit("p1", {})["status"] == "error"
 
 
 # ----------------------------------------------------- operations bounds

@@ -222,6 +222,61 @@ All notable changes to `kinetic-agent-sdk`. Format loosely follows
   without racing subscribers, losing metric updates, or corrupting JSONL
   audit records.
 
+### Security & Runtime Hardening (post-#197)
+
+Remediation of the security-boundary and runtime issues left open after the
+Agent Core / Enterprise integration (no new milestone). Reader:
+`docs/architecture/post_197_security_runtime_hardening.md`.
+
+- **P0 A2A authorization (breaking, security-motivated)** — `A2AAdapter.submit`
+  no longer accepts caller-provided `allowed` / `authorized` booleans. The only
+  authorities are a configured `authorizer` or `EnterpriseSecurity` gate; with
+  neither the adapter DENIES. Peer identity must be registered and match a
+  supplied principal; tenant isolation and child-principal escalation are
+  enforced; denied requests never reach the inbox; denials are audited
+  (redacted). Peer registry is bounded (`max_peers`).
+- **P0 MCP authorization (breaking, security-motivated)** — `MCPAdapter.invoke`
+  no longer accepts `allowed`. Authorization is decided at invoke time before
+  any side effect: `EnterpriseSecurity` gate or authorizer, else DENY. Tool
+  identity is checked (unknown tool / not-configured / unregistered tool deny),
+  transport vs execution vs tool failures are distinct
+  (`transport_unavailable` / `execution_error` / `tool_error`), audit carries a
+  correlation id.
+- **P1 Tenant isolation fail-closed** — `TenantScoped` denies unknown resources
+  by default, adds explicit public (`register_public`) vs tenant-scoped
+  resources, and a caller can no longer self-declare a resource public.
+  `AgentPlatform(profile="enterprise").create_agent` now FAILS CLOSED by default
+  (`security_require_tenant/known_resource/known_principal=True`) and associates
+  the agent's own tools with its principal tenant so they are usable while
+  cross-tenant/unknown resources stay denied.
+- **P1 Autonomy result consumption** — new `AutonomyDecision` contract
+  (continue/replan/stop/request_clarification/no_action/unsupported); Agent Core
+  consumes it (`agent.autonomy_decision`, `agent.autonomy_stop`,
+  `agent.autonomy_replanned`, `agent.autonomy_replan_ignored`,
+  `agent.autonomy_timed_out`). Replanning is bounded by `autonomy_replan_limit`;
+  stop ends the run gracefully; unsupported decisions are reported explicitly,
+  never simulated. `autonomy_timeout` bounds a slow autonomy engine (sync +
+  async).
+- **P1 Multi-Agent honest capability status** — the orchestrator tracks
+  delegations as PENDING metadata only (never fabricated `COMPLETED`) and
+  reports `capability="metadata_only"`, `execution="not_executed"`. No
+  "fully integrated" claim is made.
+- **P1 Bounded Metrics rejection tracking** — rejected metric names are a
+  bounded ring (`max_rejected_names`) with a lossless `rejected_total` counter.
+- **P1 Bounded, thread-safe Enterprise audit store + timestamp serialization** —
+  `EnterpriseSecurity(max_audit_records=...)` evicts the oldest record (counted
+  via `dropped_records`); `AuditRecord.to_dict()` now serializes `timestamp` and
+  `timestamp_iso` while keeping every historical key.
+- **P2 Bounded collections** — `DelegationCoordinator`, `InMemoryBus`, `EventSink`,
+  `WorkerRegistry`, `TaskManagement`, `ExperienceOptimizer`, `KnowledgeGraph`
+  edges, `SkillIntelligence` audit all have explicit bounds and overflow
+  counters (never silently growing memory).
+- **Tests** — new `tests/test_post197_security_runtime_hardening.py` (69): A2A /
+  MCP deny-by-default matrices, tenant isolation, autonomy consumption,
+  multi-agent honesty, metric/audit bounds, collection bounds, sync/async parity.
+  Full suite: 2409 passed / 15 skipped / 13 deselected / 1 pre-existing
+  `textual` TUI failure.
+
 ## [0.2.0] — 2026-08-24
 
 Stage 5 — Production readiness: closes the main feature gaps against the

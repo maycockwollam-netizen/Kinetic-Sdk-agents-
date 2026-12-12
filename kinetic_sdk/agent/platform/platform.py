@@ -166,6 +166,14 @@ class AgentPlatform:
         agent (with the caller-supplied security context, or a platform-scope
         context derived from the caller's principal). ``async_agent=True``
         builds an :class:`AsyncAgent` instead.
+
+        The ENTERPRISE profile FAILS CLOSED by default: created agents get
+        ``security_require_tenant=True``, ``security_require_known_resource=True``
+        and ``security_require_known_principal=True`` unless the caller
+        explicitly overrides them — so an optional setting can never silently
+        weaken the enterprise security guarantees. A no-security agent under
+        the enterprise profile gets a default (deny-by-default)
+        ``EnterpriseSecurity`` so the unified gate is never absent.
         """
         from kinetic_sdk.agent.agent import Agent
         from kinetic_sdk.agent.async_agent import AsyncAgent
@@ -173,6 +181,15 @@ class AgentPlatform:
         merged = {**self.config.agent_defaults, **kwargs}
         permission_policy = merged.pop("permission_policy", None)
         is_async = bool(merged.pop("async_agent", False))
+        enterprise = self.config.profile == PlatformProfile.ENTERPRISE.value
+        if enterprise:
+            # Fail-closed defaults; explicit caller kwargs still win.
+            merged.setdefault("security_require_tenant", True)
+            merged.setdefault("security_require_known_resource", True)
+            merged.setdefault("security_require_known_principal", True)
+        if enterprise and self.security is None:
+            # The unified security gate must exist for the enterprise profile.
+            self.security = EnterpriseSecurity()
         cls = AsyncAgent if is_async else Agent
         builder = cls(llm=llm, permission_policy=permission_policy, **merged)
         # Even when the caller passed an explicit policy, the platform must not
@@ -181,6 +198,23 @@ class AgentPlatform:
             builder.security = self.security
             if builder.security_context is None:
                 builder.security_context = self.security_context
+        if enterprise and builder.security is not None:
+            # Fail-closed, usable out of the box: register the agent's OWN
+            # tools as known resources, and (when tenant isolation is on)
+            # associate them with the agent's principal tenant. The agent may
+            # operate its own tenant-scoped tools while cross-tenant / unknown
+            # resources stay denied; operators may call ``register_public`` to
+            # widen a tool deliberately.
+            for name in list(getattr(builder, "_tools", {}) or {}):
+                builder.security.register_resource(name)
+                if (
+                    builder.security_require_tenant
+                    and builder.security_context is not None
+                    and not builder.security.tenants.known(name)
+                ):
+                    tenant = getattr(builder.security_context.principal, "tenant_id", "") or ""
+                    if tenant:
+                        builder.security.tenants.register(name, tenant)
         return builder
 
     def register_provider(self, name: str, factory: Callable[[], Any]) -> None:

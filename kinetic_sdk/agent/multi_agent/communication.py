@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import sqlite3
 import threading
+from collections import deque
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Protocol
@@ -70,12 +71,39 @@ class DeliveryEvent(str, Enum):
     DUPLICATE = "duplicate"
 
 
-@dataclass
 class EventSink:
-    events: list[tuple[str, str]] = field(default_factory=list)  # (sender->recipient, DeliveryEvent.value)
+    """Bounded delivery-event sink (never grows memory without limit).
+
+    Events are kept in a ring (``max_events``); when full the OLDEST event is
+    evicted and counted via :attr:`dropped` — evictions are observable, never
+    silent.
+    """
+
+    DEFAULT_MAX_EVENTS = 5000
+
+    def __init__(self, max_events: int = DEFAULT_MAX_EVENTS) -> None:
+        if max_events <= 0:
+            raise ValueError("max_events must be positive")
+        self._max_events = max_events
+        self._events: deque[tuple[str, str]] = deque(maxlen=max_events)
+        self._dropped = 0
+        self._lock = threading.Lock()
 
     def emit(self, key: str, event: DeliveryEvent) -> None:
-        self.events.append((key, event.value))
+        with self._lock:
+            if len(self._events) >= self._max_events:
+                self._dropped += 1
+            self._events.append((key, event.value))
+
+    @property
+    def events(self) -> tuple[tuple[str, str], ...]:
+        with self._lock:
+            return tuple(self._events)
+
+    @property
+    def dropped(self) -> int:
+        with self._lock:
+            return self._dropped
 
 
 class MessageBus(Protocol):
@@ -84,12 +112,34 @@ class MessageBus(Protocol):
 
 
 class InMemoryBus:
-    """At-most-once, in-order-per-sender, duplicate-detected in-memory bus."""
+    """At-most-once, in-order-per-sender, duplicate-detected in-memory bus.
 
-    def __init__(self, sink: EventSink | None = None) -> None:
+    Bounded: each recipient's mailbox holds at most ``max_mailbox`` messages
+    (a send past capacity is REJECTED explicitly — never stolen by eviction),
+    and the duplicate-detection window keeps at most ``max_seen`` message ids
+    (oldest-first ring). A duplicate older than the window is treated as a new
+    message — the bounded-window trade-off is documented, not hidden.
+    """
+
+    DEFAULT_MAX_MAILBOX = 1000
+    DEFAULT_MAX_SEEN = 10000
+
+    def __init__(
+        self,
+        sink: EventSink | None = None,
+        *,
+        max_mailbox: int = DEFAULT_MAX_MAILBOX,
+        max_seen: int = DEFAULT_MAX_SEEN,
+    ) -> None:
+        if max_mailbox <= 0 or max_seen <= 0:
+            raise ValueError("max_mailbox and max_seen must be positive")
         self.sink = sink or EventSink()
-        self._mailboxes: dict[str, list[MessageEnvelope]] = {}
-        self._seen: set[str] = set()
+        self._mailboxes: dict[str, deque[MessageEnvelope]] = {}
+        self._seen_ids: set[str] = set()
+        self._seen_order: deque[str] = deque(maxlen=max_seen)
+        self._max_mailbox = max_mailbox
+        self._max_seen = max_seen
+        self._dropped = 0
         self._lock = threading.Lock()
 
     def send(self, envelope: MessageEnvelope) -> bool:
@@ -98,27 +148,48 @@ class InMemoryBus:
             self.sink.emit(envelope.sender + "->" + envelope.recipient, DeliveryEvent.REJECTED)
             return False
         with self._lock:
-            if envelope.message_id in self._seen:
+            if envelope.message_id in self._seen_ids:
                 self.sink.emit(envelope.sender + "->" + envelope.recipient, DeliveryEvent.DUPLICATE)
                 return True  # idempotent: duplicate is ignored, not redelivered
-            self._seen.add(envelope.message_id)
-            self._mailboxes.setdefault(envelope.recipient, []).append(envelope)
+            self._remember_seen_locked(envelope.message_id)
+            q = self._mailboxes.get(envelope.recipient)
+            if q is None:
+                q = deque()
+                self._mailboxes[envelope.recipient] = q
+            if len(q) >= self._max_mailbox:
+                self._dropped += 1
+                self.sink.emit(envelope.sender + "->" + envelope.recipient, DeliveryEvent.REJECTED)
+                return False  # explicit mailbox-full rejection, no silent loss
+            q.append(envelope)
         self.sink.emit(envelope.sender + "->" + envelope.recipient, DeliveryEvent.SENT)
         return True
 
+    def _remember_seen_locked(self, message_id: str) -> None:
+        if len(self._seen_order) >= self._max_seen:
+            oldest = self._seen_order.popleft()
+            self._seen_ids.discard(oldest)
+        self._seen_order.append(message_id)
+        self._seen_ids.add(message_id)
+
     def receive(self, recipient: str) -> list[MessageEnvelope]:
         with self._lock:
-            mails = self._mailboxes.get(recipient, [])
-            self._mailboxes[recipient] = []
+            mails = self._mailboxes.get(recipient)
+            self._mailboxes[recipient] = deque()
         out = []
         now = time.monotonic()
-        for env in mails:
+        for env in mails or []:
             if env.expires_at and now >= env.expires_at:
                 self.sink.emit(env.sender + "->" + env.recipient, DeliveryEvent.EXPIRED)
                 continue
             self.sink.emit(env.sender + "->" + env.recipient, DeliveryEvent.RECEIVED)
             out.append(env)
         return out
+
+    @property
+    def dropped(self) -> int:
+        """Count of sends rejected because a mailbox was full (explicit, not silent)."""
+        with self._lock:
+            return self._dropped
 
     def __len__(self) -> int:
         with self._lock:

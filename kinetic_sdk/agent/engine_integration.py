@@ -25,6 +25,7 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass
+from enum import Enum
 from typing import Any
 
 from kinetic_sdk.agent.autonomy.context import PhaseContext, new_phase_run_id
@@ -34,9 +35,11 @@ from kinetic_sdk.agent.enterprise_security.security import (
 )
 
 __all__ = [
+    "AutonomyActionTaken",
     "ToolAuthDecision",
     "build_security_context",
     "child_context_for",
+    "consume_autonomy_decision",
     "derive_child_principal",
     "enforce_tool_security",
     "feedback_store_for",
@@ -214,6 +217,58 @@ def run_autonomy_stage(
     host.autonomy_result = result
     host.autonomy_phase_context = ctx
     return result
+
+
+@dataclass(frozen=True)
+class AutonomyActionTaken:
+    """The bounded, validated consumption of ONE autonomy proposal.
+
+    Agent Core maps the autonomy proposal to a safe, supported action:
+
+    * ``decision`` — the normalized decision name (none / continue /
+      replan / stop / request_clarification / no_action / unsupported).
+    * ``action`` — what Agent Core will actually do:
+      ``continue``, ``stop``, ``replan``, ``none`` or ``unsupported``.
+    * ``handled`` — False when the decision is NOT supported by Agent Core in
+      this version (surfaced explicitly, never simulated).
+    """
+
+    decision: str
+    action: str
+    handled: bool
+    reason: str = ""
+
+
+_AUTONOMY_DECISION_MAP = {
+    "continue": ("continue", "continue", True),
+    "no_action": ("no_action", "none", True),
+    "stop": ("stop", "stop", True),
+    "replan": ("replan", "replan", True),
+    "request_clarification": ("request_clarification", "unsupported", False),
+    "unsupported": ("unsupported", "unsupported", False),
+}
+
+
+def consume_autonomy_decision(result: Any) -> AutonomyActionTaken:
+    """Turn an autonomy :class:`PhaseResult` into a bounded Agent Core action.
+
+    Autonomy is a proposal layer: this NEVER executes tools, grants
+    permissions, mutates the security context, or marks a task complete. It
+    only decides which Agent Core control to invoke (continue / replan / stop)
+    and reports ``unsupported`` for anything Agent Core cannot honour — an
+    invalid or unknown decision is never treated as a silent no-op.
+    """
+    decision = getattr(result, "decision", None)
+    reason = str(getattr(result, "decision_reason", "") or "")
+    if decision is None:
+        return AutonomyActionTaken("none", "none", True, "no decision proposed")
+    raw = (decision.value if isinstance(decision, Enum) else str(decision)).strip().lower()
+    mapped = _AUTONOMY_DECISION_MAP.get(raw)
+    if mapped is None:
+        return AutonomyActionTaken("unsupported", "unsupported", False,
+                                   f"unknown autonomy decision {raw!r}")
+    decision_name, action, handled = mapped
+    return AutonomyActionTaken(decision_name, action, handled, reason)
 
 
 # ------------------------------------------------------------- multi-agent

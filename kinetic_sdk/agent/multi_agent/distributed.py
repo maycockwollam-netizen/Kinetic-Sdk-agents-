@@ -78,14 +78,43 @@ def _valid(from_state: WorkerLifecycle, to_state: WorkerLifecycle) -> bool:
 class WorkerRegistry:
     """In-process worker registry with validated lifecycle + heartbeats."""
 
-    def __init__(self, *, stale_after: float = 60.0) -> None:
+    DEFAULT_MAX_WORKERS = 1024
+
+    def __init__(self, *, stale_after: float = 60.0, max_workers: int = DEFAULT_MAX_WORKERS) -> None:
+        if max_workers <= 0:
+            raise ValueError("max_workers must be positive")
         self.stale_after = stale_after
+        self._max_workers = max_workers
         self._workers: dict[str, tuple[WorkerLifecycle, float]] = {}
+        self._dropped = 0
         self._lock = threading.Lock()
 
-    def register(self, worker_id: str, token: str) -> None:
+    def register(self, worker_id: str, token: str) -> bool:
+        """Register a worker; returns False when the registry is at capacity.
+
+        Terminated/offline workers are pruned first to make room; otherwise a
+        registration past ``max_workers`` is rejected (counted via ``dropped``)
+        instead of growing memory without limit.
+        """
         with self._lock:
+            if worker_id not in self._workers and len(self._workers) >= self._max_workers:
+                self._prune_locked()
+                if len(self._workers) >= self._max_workers:
+                    self._dropped += 1
+                    return False
             self._workers[worker_id] = (WorkerLifecycle.READY, time.monotonic())
+            return True
+
+    def _prune_locked(self) -> None:
+        terminal = {WorkerLifecycle.OFFLINE, WorkerLifecycle.TERMINATED}
+        for wid in [w for w, (s, _) in self._workers.items() if s in terminal]:
+            del self._workers[wid]
+
+    @property
+    def dropped(self) -> int:
+        """Count of registrations rejected because the registry was at capacity."""
+        with self._lock:
+            return self._dropped
 
     def transition(self, worker_id: str, to: WorkerLifecycle) -> bool:
         with self._lock:

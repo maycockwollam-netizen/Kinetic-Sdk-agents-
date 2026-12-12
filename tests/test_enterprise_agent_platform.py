@@ -131,11 +131,18 @@ def test_integration_registry_protocols():
     assert "tools:call" in reg.capabilities()["mcp"]
 
 
-def test_mcp_adapter_respects_auth():
+def test_mcp_adapter_fails_closed_without_authorizer_or_tools():
     a = MCPAdapter()
-    assert a.invoke("x", {}, allowed=False)["error_type"] == "unauthorized"
-    # Without a real MCP runtime the adapter FAILS CLOSED (never fakes success).
-    res = a.invoke("x", {}, allowed=True)
+    # An unconfigured adapter FAILS CLOSED (``not_configured``) even with NO
+    # authorizer — it never fakes success, and no caller boolean can change it.
+    assert a.invoke("x", {})["error_type"] == "not_configured"
+
+
+def test_mcp_adapter_fails_closed_without_runtime():
+    # With an allowed authorizer but no real tool set, the adapter FAILS CLOSED
+    # (never fakes success).
+    a = MCPAdapter(authorizer=lambda tool, args: True)
+    res = a.invoke("x", {})
     assert res["ok"] is False and res["error_type"] == "not_configured"
 
 
@@ -143,19 +150,30 @@ def test_mcp_adapter_dispatches_real_tool():
     from kinetic_sdk.testing import MockTool
 
     real = MockTool("mcp.remote", result=ToolResult(output="hello world"))
-    a = MCPAdapter(tools={"mcp.remote": real})
-    res = a.invoke("mcp.remote", {}, allowed=True)
+    a = MCPAdapter(tools={"mcp.remote": real}, authorizer=lambda tool, args: True)
+    res = a.invoke("mcp.remote", {})
     assert res["ok"] is True and res["tool"] == "mcp.remote" and res["result"] == "hello world"
     # unknown tool -> typed error, not a fabricated success
-    assert a.invoke("ghost", {}, allowed=True)["error_type"] == "unknown_tool"
+    assert a.invoke("ghost", {})["error_type"] == "unknown_tool"
+
+
+def test_mcp_adapter_no_authorizer_denies_real_tool():
+    from kinetic_sdk.testing import MockTool
+
+    real = MockTool("mcp.remote", result=ToolResult(output="secret"))
+    a = MCPAdapter(tools={"mcp.remote": real})
+    # Executing a real tool still requires a trust decision — deny, and no side
+    # effect (the tool must not run).
+    assert a.invoke("mcp.remote", {})["error_type"] == "unauthorized"
+    assert a.invoke("mcp.remote", {})["ok"] is False
 
 
 def test_mcp_adapter_authorizer_denies():
     from kinetic_sdk.testing import MockTool
 
     real = MockTool("mcp.remote", result=ToolResult(output="secret"))
-    a = MCPAdapter(tools={"mcp.remote": real})
-    res = a.invoke("mcp.remote", {}, allowed=True, authorizer=lambda t, args: False)
+    a = MCPAdapter(tools={"mcp.remote": real}, authorizer=lambda t, args: False)
+    res = a.invoke("mcp.remote", {})
     assert res["error_type"] == "unauthorized" and res["ok"] is False
 
 
@@ -164,7 +182,11 @@ def test_a2a_unknown_peer_rejected():
     a.register_peer("peer1", {"name": "peer1"})
     assert a.discover() == ["peer1"]
     assert a.submit("ghost", {})["status"] == "error"
-    assert a.submit("peer1", {}, allowed=True)["status"] == "accepted"
+    # A registered peer still needs a trust decision: NO authorizer -> DENY.
+    assert a.submit("peer1", {})["status"] == "error"
+    # With an authorizer that allows, the registered peer's submit is accepted.
+    a.authorizer = lambda peer, task: True
+    assert a.submit("peer1", {})["status"] == "accepted"
 
 
 def test_external_validation_rejects_unknown_identity():
