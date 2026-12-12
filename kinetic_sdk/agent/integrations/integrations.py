@@ -250,6 +250,24 @@ def _security_context_for(principal: Any, correlation_id: str) -> Any:
     return SecurityContext(principal=principal, correlation_id=correlation_id)
 
 
+def _principal_identity(principal: Any) -> str | None:
+    """Extract and normalize an authenticated principal id.
+
+    Returns the trimmed id, or ``None`` when there is no valid identity
+    (missing principal, missing id, or an empty / whitespace-only id) — such
+    identities must be rejected, not treated as anonymous access. Leading /
+    trailing whitespace is trimmed so ``" peer "`` and ``"peer"`` compare as
+    the same id without inventing distinct identities.
+    """
+    if principal is None:
+        return None
+    raw = getattr(principal, "principal_id", None)
+    if not isinstance(raw, str):
+        return None
+    pid = raw.strip()
+    return pid or None
+
+
 def _is_transport_error(exc: Exception) -> bool:
     """True when the raised exception means the MCP transport is unavailable."""
     try:
@@ -360,18 +378,23 @@ class A2AAdapter:
         peer: str,
         task: dict[str, Any],
         *,
-        principal: Any | None = None,
+        principal: Any,
         correlation_id: str = "",
     ) -> dict[str, Any]:
         # -- Peer identity: the peer must be a registered agent. ------------
         if peer not in self._peers:
             return {"status": "error", "reason": "unknown_agent"}
-        # A caller may not impersonate a different principal: the supplied
-        # identity (when any) must belong to the peer it claims to act for.
-        if principal is not None:
-            pid = (getattr(principal, "principal_id", None) or "").strip()
-            if pid and pid != peer:
-                return self._deny(peer, task, "identity_mismatch", correlation_id)
+        # -- Principal identity: MANDATORY and validated, not conditional. ---
+        # A valid authenticated principal is required; its normalized identity
+        # must equal the registered peer. Missing / empty / whitespace-only /
+        # mismatched identities are denied BEFORE any authorization or side
+        # effect, and caller-controlled booleans cannot override this.
+        pid = _principal_identity(principal)
+        if pid is None:
+            return self._deny(peer, task, "identity_required", correlation_id,
+                              detail="a valid authenticated principal is required")
+        if pid != peer:
+            return self._deny(peer, task, "identity_mismatch", correlation_id)
         # -- Authorization decided here, at the trust boundary. -------------
         denied = self._authorize(peer, task, principal, correlation_id)
         if denied is not None:

@@ -128,14 +128,20 @@ class TenantScoped:
       default: with ``fail_closed`` (the default) ``can_access`` denies it, so
       an unregistered resource cannot slip through a tenant-ownership check.
     * **public** — registered via :meth:`register_public`. Accessible to any
-      tenant principal (a deliberate, owner-level decision — a caller can never
-      self-declare a resource public at call time).
+      **registered** tenant principal (a deliberate, owner-level decision — a
+      caller can never self-declare a resource public at call time, and a
+      public resource never bypasses tenant-identity validation).
     * **tenant-scoped** — registered via :meth:`register` for one owning
       tenant.
 
-    A missing tenant id never passes the check. ``fail_closed=False`` is the
-    legacy behaviour (an un-scoped resource is accessible) and is only meant
-    for non-enterprise callers; the Enterprise profile uses fail-closed.
+    A tenant is only **known** once it is registered — either implicitly as an
+    owner of a tenant-scoped resource (:meth:`register`) or explicitly via
+    :meth:`register_tenant` (needed for tenants that only access public
+    resources). When tenant scope is enforced, an unregistered tenant id is
+    rejected, so an attacker cannot mint an arbitrary tenant id.
+    ``fail_closed=False`` is the legacy behaviour (an un-scoped resource is
+    accessible) and is only meant for non-enterprise callers; the Enterprise
+    profile uses fail-closed.
     """
 
     _PUBLIC = "__public__"
@@ -143,15 +149,40 @@ class TenantScoped:
 
     def __init__(self, *, fail_closed: bool = True) -> None:
         self._owner: dict[str, str] = {}
+        self._known_tenants: set[str] = set()
         self._fail_closed = fail_closed
 
+    @staticmethod
+    def _require_tenant_id(tenant_id: str) -> str:
+        if not isinstance(tenant_id, str) or not tenant_id.strip():
+            raise ValueError("tenant_id must be a non-empty string")
+        return tenant_id
+
     def register(self, resource: str, tenant_id: str) -> None:
-        """Mark *resource* as owned by *tenant_id* (tenant-scoped)."""
-        self._owner[resource] = tenant_id
+        """Mark *resource* as owned by *tenant_id* (tenant-scoped).
+
+        The owning tenant becomes a *registered* (known) tenant implicitly, so
+        a tenant that owns a resource can be validated.
+        """
+        tid = self._require_tenant_id(tenant_id)
+        self._owner[resource] = tid
+        self._known_tenants.add(tid)
+
+    def register_tenant(self, tenant_id: str) -> None:
+        """Explicitly register a tenant id as *known*.
+
+        Required for a tenant that only accesses public resources (no owned
+        tenant-scoped resource). Empty / whitespace-only ids are rejected.
+        """
+        self._known_tenants.add(self._require_tenant_id(tenant_id))
 
     def register_public(self, resource: str) -> None:
-        """Mark *resource* as a public resource (any tenant may access it)."""
+        """Mark *resource* as a public resource."""
         self._owner[resource] = self._PUBLIC
+
+    def known_tenant(self, tenant_id: str) -> bool:
+        """True when the exact tenant id is a registered (known) tenant."""
+        return tenant_id in self._known_tenants
 
     def is_public(self, resource: str) -> bool:
         return self._owner.get(resource) == self._PUBLIC
@@ -172,7 +203,9 @@ class TenantScoped:
         if owner is self._UNKNOWN:
             return not self._fail_closed  # unknown resource: deny by default
         if owner == self._PUBLIC:
-            return bool(tenant_id)  # public resource requires a tenant context
+            # A public resource still requires a REGISTERED tenant context:
+            # it must never become a way to bypass tenant-identity validation.
+            return self.known_tenant(tenant_id)
         if not tenant_id:
             return False
         return owner == tenant_id
@@ -274,6 +307,7 @@ class EnterpriseSecurity:
             ))
             return AuthorizationResult(Decision.DENY, reason, ctx.policy_version, ctx.correlation_id)
 
+        tenant_id = getattr(ctx.principal, "tenant_id", "") or ""
         if require_known_principal:
             known = self.known_principals
             principal_id = (ctx.principal.principal_id or "").strip()
@@ -282,10 +316,21 @@ class EnterpriseSecurity:
         if require_known_resource:
             if self.resource_catalog is None or resource not in self.resource_catalog:
                 return _deny("unknown resource", "validation:unknown_resource")
-        if require_tenant and not ctx.principal.tenant_id:
-            # A policy that requires tenant isolation must never proceed with
-            # an un-scoped principal (fail closed, never bypass the control).
-            return _deny("missing tenant context", "validation:missing_tenant")
+        if require_tenant_scope:
+            # Tenant-scope enforcement validates tenant identity INDEPENDENTLY
+            # of ``require_tenant``: an operation that requires tenant scope can
+            # never be satisfied by a missing, empty, whitespace-only or
+            # unregistered tenant id — that is a hard, fail-closed denial that
+            # ``require_tenant=False`` cannot bypass.
+            if not isinstance(tenant_id, str) or not tenant_id.strip():
+                return _deny("missing tenant context", "validation:missing_tenant")
+            if not self.tenants.known_tenant(tenant_id):
+                return _deny("unknown tenant", "validation:unknown_tenant")
+        elif require_tenant:
+            # Generic "operation requires a tenant context" flag (no ownership
+            # scope checks): a missing tenant is still denied.
+            if not isinstance(tenant_id, str) or not tenant_id.strip():
+                return _deny("missing tenant context", "validation:missing_tenant")
         try:
             decision = self.policy.evaluate(ctx.principal, action, resource)
         except Exception as exc:  # noqa: BLE001 - a failed policy must never grant
@@ -297,10 +342,10 @@ class EnterpriseSecurity:
                                      policy_version=ctx.policy_version))
             return AuthorizationResult(Decision.DENY, f"policy evaluation failed: {type(exc).__name__}",
                                        ctx.policy_version, ctx.correlation_id)
-        if require_tenant_scope and ctx.principal.tenant_id:
+        if require_tenant_scope:
             # Fail closed: an UNREGISTERED resource is not a valid tenant
             # resource (never default to accessible) and a registered resource
-            # must belong to the principal's tenant.
+            # must belong to the principal's (already validated) tenant.
             if not self.tenants.known(resource):
                 self._record(AuditRecord(action=action, actor=ctx.principal.principal_id,
                                          resource=resource, decision="deny",
@@ -309,7 +354,7 @@ class EnterpriseSecurity:
                                          policy_version=ctx.policy_version))
                 return AuthorizationResult(Decision.DENY, "unknown resource rejected",
                                            ctx.policy_version, ctx.correlation_id)
-            if not self.tenants.can_access(resource, ctx.principal.tenant_id):
+            if not self.tenants.can_access(resource, tenant_id):
                 self._record(AuditRecord(action=action, actor=ctx.principal.principal_id,
                                          resource=resource, decision="deny",
                                          reason="validation:cross_tenant",

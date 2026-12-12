@@ -192,6 +192,7 @@ def test_security_missing_tenant_denied():
 def test_security_tenant_mismatch_denied():
     sec = _sec({("work", "execute", "work")})
     sec.tenants.register("work", "t1")
+    sec.tenants.register_tenant("t2")  # both tenants are known; t2 simply lacks ownership
     a = _agent(
         MockLLMClient([tool_response(call_id="c1", name="work", arguments={}), text_response("x")]),
         [MockTool("work", result="ok")],
@@ -519,10 +520,11 @@ def test_mcp_adapter_fails_closed_without_runtime():
 def test_a2a_inbox_bounded_backpressure():
     a = A2AAdapter(max_inbox=2, authorizer=lambda peer, task: True)
     a.register_peer("p1", {})
-    assert a.submit("p1", {"t": 1})["status"] == "accepted"
-    assert a.submit("p1", {"t": 2})["status"] == "accepted"
-    assert a.submit("p1", {"t": 3})["status"] == "error"
-    assert a.submit("p1", {"t": 3})["reason"] == "inbox_full"
+    p = _principal(pid="p1", tenant="")
+    assert a.submit("p1", {"t": 1}, principal=p)["status"] == "accepted"
+    assert a.submit("p1", {"t": 2}, principal=p)["status"] == "accepted"
+    assert a.submit("p1", {"t": 3}, principal=p)["status"] == "error"
+    assert a.submit("p1", {"t": 3}, principal=p)["reason"] == "inbox_full"
     assert len(a.received) == 2
 
 
@@ -530,14 +532,15 @@ def test_a2a_inbox_authorization_at_boundary():
     a = A2AAdapter()
     a.register_peer("p1", {})
     a.authorizer = lambda peer, task: False
-    assert a.submit("p1", {})["status"] == "error"
+    p = _principal(pid="p1", tenant="")
+    assert a.submit("p1", {}, principal=p)["status"] == "error"
     # No caller-provided ``authorized=True`` can bypass the authorizer: the
     # same submit must STILL be denied (the old bypass path is gone).
-    assert a.submit("p1", {})["status"] == "error"
+    assert a.submit("p1", {}, principal=p)["status"] == "error"
     # Missing authorizer (no trust decision) -> DEFAULT DENY.
     a2 = A2AAdapter()
     a2.register_peer("p1", {})
-    assert a2.submit("p1", {})["status"] == "error"
+    assert a2.submit("p1", {}, principal=p)["status"] == "error"
 
 
 # ----------------------------------------------------- operations bounds
