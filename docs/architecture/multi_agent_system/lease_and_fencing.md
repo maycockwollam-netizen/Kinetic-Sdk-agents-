@@ -1,0 +1,1 @@
+# Monotonic fencing tokens: stale lease holders cannot overwrite newer results (`fence_current`); validate ownership before mutation.

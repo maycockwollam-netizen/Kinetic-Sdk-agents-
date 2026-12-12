@@ -1,0 +1,1 @@
+# Single-host / in-process only (cross-host deferred). SqliteBus/SqliteWorkerRegistry are single-host. No exactly-once.

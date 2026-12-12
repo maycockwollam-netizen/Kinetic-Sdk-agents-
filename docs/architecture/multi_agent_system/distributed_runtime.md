@@ -1,0 +1,1 @@
+# #205 Distributed runtime: worker lifecycle, registry (InMemory + SQLite single-host), assignment, lease+fencing tokens. Scope: in-process/single-host only; cross-host NOT faked.

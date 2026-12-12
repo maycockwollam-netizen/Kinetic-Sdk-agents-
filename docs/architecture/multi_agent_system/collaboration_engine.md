@@ -1,0 +1,1 @@
+# #202 Collaboration: AgentIdentity (process-independent), CollaborationContext (controlled shared context), patterns, conflict classification, UnionResult.

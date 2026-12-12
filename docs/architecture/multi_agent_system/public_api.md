@@ -1,0 +1,1 @@
+# Importable from kinetic_sdk.agent.multi_agent; Agent/AsyncAgent opt-in `multi_agent` param; all additive.

@@ -1,0 +1,1 @@
+# No permission/approval/governance bypass; no untrusted message instruction injection; no unbounded delegation/queues; no stagnant writes; no secret leaks.

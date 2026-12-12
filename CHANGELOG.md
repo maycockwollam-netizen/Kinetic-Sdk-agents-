@@ -6,6 +6,16 @@ All notable changes to `kinetic-agent-sdk`. Format loosely follows
 ## [Unreleased]
 
 ### Added
+- **Phase 2 — Enterprise Multi-Agent System (PR #202-#206)** —
+  `kinetic_sdk/agent/multi_agent/` adds five advisory engines over one system:
+  Collaboration (#202, identity + shared context + conflict classification),
+  Delegation (#203, policies + cycle detection + parent-child integrity),
+  Communication (#204, typed envelopes + InMemory/SQLite buses, no exactly-once),
+  Distributed Runtime (#205, worker lifecycle + monotonic lease fencing;
+  in-process/single-host only), and Multi-Agent Evaluation (#206, deterministic
+  metrics + honest single-vs-multi). `MultiAgentOrchestrator` composes them;
+  `Agent`/`AsyncAgent` gain opt-in `multi_agent`. See
+  `docs/architecture/multi_agent_system/` + ADR-0008.
 - **Phase 1 — Advanced Agent Intelligence & Autonomy (PR #194-#201)** —
   `kinetic_sdk/agent/autonomy/` adds eight advisory engines over one shared
   `PhaseContext`: Memory Intelligence (#194, tiers + hybrid retrieval +

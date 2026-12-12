@@ -1,0 +1,1 @@
+# Audit: baseline main 54395ae (#189-#194 merged). Reused Agent Core/ownership/verification/recovery/memory. Missing -> the 5 engines. Integration boundary: multi-agent never bypasses permission/approval/governance.

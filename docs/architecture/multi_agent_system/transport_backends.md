@@ -1,0 +1,1 @@
+# InMemoryBus (at-most-once + duplicate detection) and SqliteBus (single-host persistence). External brokers are not required.

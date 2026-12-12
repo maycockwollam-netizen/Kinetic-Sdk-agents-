@@ -1,0 +1,1 @@
+# #204 Communication: typed MessageEnvelope (+ message types), validation (untrusted payload = data), delivery semantics (at-most-once / at-least-once), expiry, Duplicate detection.

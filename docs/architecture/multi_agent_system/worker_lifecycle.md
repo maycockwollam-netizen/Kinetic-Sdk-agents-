@@ -1,0 +1,1 @@
+# Worker transitions (registering->ready->busy->draining->offline/terminated) validated + observable.

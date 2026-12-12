@@ -292,6 +292,7 @@ class AsyncAgent:
         intelligence: IntelligenceOrchestrator | None = None,
         execution_excellence: Any | None = None,
         autonomy: Any | None = None,
+        multi_agent: Any | None = None,
     ) -> None:
         if isinstance(llm, AsyncLLMClient):
             self.llm: AsyncLLMClient = llm
@@ -495,6 +496,7 @@ class AsyncAgent:
         self.exec_result: Any | None = None
         self.autonomy = autonomy
         self.autonomy_result: Any | None = None
+        self.multi_agent = multi_agent
         self._restored_plan: TaskPlan | None = None
         self._tool_attempts: dict[str, int] = {}
         #: Optional explicit task planner (see :mod:`task`).

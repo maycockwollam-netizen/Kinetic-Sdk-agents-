@@ -1,0 +1,1 @@
+# #203 Delegation: DelegationPolicy (depth/concurrency/budget/type/capability), cycle detection, aggregation, parent-child integrity (child cannot exceed parent policy).

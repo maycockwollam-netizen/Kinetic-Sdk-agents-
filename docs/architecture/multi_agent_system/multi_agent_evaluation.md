@@ -1,0 +1,1 @@
+# #206 Evaluation: deterministic metrics; single-vs-multi comparison is direction-aware and never assumes multi is superior.

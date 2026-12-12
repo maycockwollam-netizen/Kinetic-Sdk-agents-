@@ -1,0 +1,1 @@
+# KINETIC Multi-Agent System — Phase 2 (PR #202-#206). Five engines under `kinetic_sdk/agent/multi_agent/` (collaboration, delegation, communication, distributed runtime, evaluation) unified by MultiAgentOrchestrator.

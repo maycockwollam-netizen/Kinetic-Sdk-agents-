@@ -1,0 +1,1 @@
+# Backward compatible: multi_agent defaults to None; no existing signature changes; All engines are advisory.

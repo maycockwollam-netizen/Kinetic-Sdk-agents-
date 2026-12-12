@@ -1,0 +1,1 @@
+# Overview: collaboration.py, delegation.py, communication.py (typing + InMemory/Sqlite), distributed.py (worker/lease+fencing), evaluation.py, orchestrator.py. Advisory; executes via Agent Core.
