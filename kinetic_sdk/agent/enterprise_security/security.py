@@ -8,7 +8,12 @@ bypasses; a failed/unavailable authorization must not silently grant.
 
 from __future__ import annotations
 
+import threading
+import time
+import uuid
+from collections import deque
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Protocol
 
@@ -23,9 +28,6 @@ __all__ = [
     "SecurityContext",
     "TenantScoped",
 ]
-
-import time
-import uuid
 
 
 class IdentityKind(str, Enum):
@@ -99,9 +101,18 @@ class AuditRecord:
     policy_version: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
+        """Serialize the record, including the monotonic-independent timestamp.
+
+        ``timestamp`` is the raw epoch (float) for lossless round-tripping;
+        ``timestamp_iso`` is a stable ISO-8601 UTC string for external
+        consumers. Both fields are deterministic and secret-free.
+        """
         return {"event_id": self.event_id, "action": self.action, "actor": self.actor,
                 "resource": self.resource, "decision": self.decision, "reason": self.reason,
-                "correlation_id": self.correlation_id, "policy_version": self.policy_version}
+                "correlation_id": self.correlation_id, "policy_version": self.policy_version,
+                "timestamp": self.timestamp,
+                "timestamp_iso": datetime.fromtimestamp(self.timestamp, tz=timezone.utc)
+                .isoformat(timespec="milliseconds")}
 
 
 class PolicyProcessor(Protocol):
@@ -109,21 +120,61 @@ class PolicyProcessor(Protocol):
 
 
 class TenantScoped:
-    """Guardrail: check that a resource belongs to the tenant before use."""
+    """Guardrail: check that a resource belongs to the tenant before use.
 
-    def __init__(self) -> None:
+    Every resource is one of three explicit states:
+
+    * **unknown** — never registered. NEVER treated as a valid resource by
+      default: with ``fail_closed`` (the default) ``can_access`` denies it, so
+      an unregistered resource cannot slip through a tenant-ownership check.
+    * **public** — registered via :meth:`register_public`. Accessible to any
+      tenant principal (a deliberate, owner-level decision — a caller can never
+      self-declare a resource public at call time).
+    * **tenant-scoped** — registered via :meth:`register` for one owning
+      tenant.
+
+    A missing tenant id never passes the check. ``fail_closed=False`` is the
+    legacy behaviour (an un-scoped resource is accessible) and is only meant
+    for non-enterprise callers; the Enterprise profile uses fail-closed.
+    """
+
+    _PUBLIC = "__public__"
+    _UNKNOWN = object()
+
+    def __init__(self, *, fail_closed: bool = True) -> None:
         self._owner: dict[str, str] = {}
+        self._fail_closed = fail_closed
 
     def register(self, resource: str, tenant_id: str) -> None:
+        """Mark *resource* as owned by *tenant_id* (tenant-scoped)."""
         self._owner[resource] = tenant_id
 
+    def register_public(self, resource: str) -> None:
+        """Mark *resource* as a public resource (any tenant may access it)."""
+        self._owner[resource] = self._PUBLIC
+
+    def is_public(self, resource: str) -> bool:
+        return self._owner.get(resource) == self._PUBLIC
+
     def tenant_of(self, resource: str) -> str | None:
-        return self._owner.get(resource)
+        """Owning tenant of a tenant-scoped resource (None for public/unknown)."""
+        owner = self._owner.get(resource)
+        if owner is None or owner == self._PUBLIC:
+            return None
+        return owner
+
+    def known(self, resource: str) -> bool:
+        """True when the resource is registered (public or tenant-scoped)."""
+        return resource in self._owner
 
     def can_access(self, resource: str, tenant_id: str) -> bool:
-        owner = self._owner.get(resource)
-        if owner is None:
-            return True  # un-scoped resource is accessible (documented)
+        owner = self._owner.get(resource, self._UNKNOWN)
+        if owner is self._UNKNOWN:
+            return not self._fail_closed  # unknown resource: deny by default
+        if owner == self._PUBLIC:
+            return bool(tenant_id)  # public resource requires a tenant context
+        if not tenant_id:
+            return False
         return owner == tenant_id
 
 
@@ -146,11 +197,15 @@ class EnterpriseSecurity:
     The coordinator is *deny-by-default* regardless of the attached policy: a
     failed/unavailable policy evaluation never grants, an unknown principal
     never bypasses (opt-in ``require_known_principal``), an unregistered
-    resource is rejected (opt-in ``require_known_resource``) and a missing
-    tenant context is rejected when tenant scope is required (opt-in
-    ``require_tenant``). Every decision is appended to a structured audit log
-    whose text reason is secret-redacted.
+    resource is rejected (opt-in ``require_known_resource``; and by default
+    through the fail-closed tenant scope) and a missing tenant context is
+    rejected when tenant scope is required (opt-in ``require_tenant``). Every
+    decision is appended to a BOUNDED, thread-safe structured audit log whose
+    text reason is secret-redacted; evicted records are counted, never silently
+    lost.
     """
+
+    DEFAULT_MAX_AUDIT_RECORDS = 1000
 
     def __init__(
         self,
@@ -158,10 +213,16 @@ class EnterpriseSecurity:
         *,
         resource_catalog: set[str] | None = None,
         known_principals: set[str] | None = None,
+        tenant_scope: TenantScoped | None = None,
+        max_audit_records: int = DEFAULT_MAX_AUDIT_RECORDS,
     ) -> None:
+        if max_audit_records <= 0:
+            raise ValueError("max_audit_records must be positive")
         self.policy = policy or DenyByDefaultPolicy()
-        self.tenants = TenantScoped()
-        self._audit: list[AuditRecord] = []
+        self.tenants = tenant_scope or TenantScoped()
+        self._audit: deque[AuditRecord] = deque(maxlen=max_audit_records)
+        self._max_audit_records = max_audit_records
+        self._lock = threading.Lock()
         #: Optional registry of permissible resource names. When set AND
         #: ``require_known_resource=True`` on :meth:`authorize`, an
         #: unregistered resource is denied. ``None`` keeps the historical
@@ -237,11 +298,23 @@ class EnterpriseSecurity:
             return AuthorizationResult(Decision.DENY, f"policy evaluation failed: {type(exc).__name__}",
                                        ctx.policy_version, ctx.correlation_id)
         if require_tenant_scope and ctx.principal.tenant_id:
+            # Fail closed: an UNREGISTERED resource is not a valid tenant
+            # resource (never default to accessible) and a registered resource
+            # must belong to the principal's tenant.
+            if not self.tenants.known(resource):
+                self._record(AuditRecord(action=action, actor=ctx.principal.principal_id,
+                                         resource=resource, decision="deny",
+                                         reason="validation:unknown_resource",
+                                         correlation_id=ctx.correlation_id,
+                                         policy_version=ctx.policy_version))
+                return AuthorizationResult(Decision.DENY, "unknown resource rejected",
+                                           ctx.policy_version, ctx.correlation_id)
             if not self.tenants.can_access(resource, ctx.principal.tenant_id):
                 self._record(AuditRecord(action=action, actor=ctx.principal.principal_id,
                                          resource=resource, decision="deny",
                                          reason="validation:cross_tenant",
-                                         correlation_id=ctx.correlation_id))
+                                         correlation_id=ctx.correlation_id,
+                                         policy_version=ctx.policy_version))
                 return AuthorizationResult(Decision.DENY, "cross-tenant access rejected",
                                            ctx.policy_version, ctx.correlation_id)
         self._record(AuditRecord(action=action, actor=ctx.principal.principal_id,
@@ -251,11 +324,31 @@ class EnterpriseSecurity:
         return AuthorizationResult(decision, "policy", ctx.policy_version, ctx.correlation_id)
 
     def _record(self, record: AuditRecord) -> None:
-        """Append one audit record; the store is bounded (never unbounded)."""
-        self._audit.append(record)
+        """Append one audit record under a bounded, thread-safe store.
+
+        When the retention bound is hit the OLDEST record is evicted and the
+        eviction is counted (never silent, never unbounded). The append is
+        atomic so concurrent authorizations cannot tear the store.
+        """
+        with self._lock:
+            if len(self._audit) >= self._max_audit_records:
+                self._dropped_audit += 1  # explicit eviction counter
+            self._audit.append(record)
 
     def audit_log(self) -> tuple[AuditRecord, ...]:
-        return tuple(self._audit)
+        """Snapshot of the retained audit records (oldest first)."""
+        with self._lock:
+            return tuple(self._audit)
+
+    @property
+    def max_audit_records(self) -> int:
+        return self._max_audit_records
+
+    @property
+    def dropped_records(self) -> int:
+        """Count of audit records evicted because the retention bound was hit."""
+        with self._lock:
+            return self._dropped_audit
 
 
 def _safe_reason(exc: Exception) -> str:

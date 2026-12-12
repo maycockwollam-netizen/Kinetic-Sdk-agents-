@@ -38,6 +38,13 @@ class MultiAgentResult:
     messages: int = 0
     workers: int = 0
     evaluation: MetricsReport | None = None
+    #: Honest capability status. This module coordinates COLLABORATION ONLY
+    #: (metadata): it never spawns/executes child agents. Real child execution
+    #: is the Agent Core subagent machinery; until that is wired here the
+    #: status stays "metadata_only" / "not_executed" — never reported as
+    #: real multi-agent execution.
+    capability: str = "metadata_only"
+    execution: str = "not_executed"
 
 
 class MultiAgentOrchestrator:
@@ -81,15 +88,20 @@ class MultiAgentOrchestrator:
             conflicts=tuple(conflicts),
         )
         for i, p in enumerate(participants):
+            # Delegations are tracked as PENDING *proposals* only. This
+            # orchestrator coordinates metadata; it never runs a child task, so
+            # it MUST NOT record COMPLETED — that would fabricate execution.
             self.delegation.track(task_id=f"t{i}", parent=coordinator.agent_id,
                                   child=p.agent_id, requirement="part", depth=1,
-                                  state=DelegationState.COMPLETED)
+                                  state=DelegationState.PENDING)
         return MultiAgentResult(
             collaboration=collab_result,
             delegations=self.delegation.tasks,
             messages=len(self.bus),
             workers=len(self.workers.workers()),
             evaluation=None,
+            capability="metadata_only",
+            execution="not_executed",
         )
 
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -36,12 +37,16 @@ class KGFact:
 class KnowledgeGraph:
     """In-memory graph with schema versioning + node/depth bounds + provenance."""
 
-    def __init__(self, schema_version: int = 1, max_nodes: int = 10000, max_depth: int = 10) -> None:
+    def __init__(self, schema_version: int = 1, max_nodes: int = 10000,
+                 max_depth: int = 10, max_edges: int = 20000) -> None:
         self.schema_version = schema_version
         self.max_nodes = max_nodes
         self.max_depth = max_depth
         self._nodes: dict[str, GraphNode] = {}
-        self._edges: list[GraphRel] = []
+        #: Bounded ring: the OLDEST edge is evicted when full (counted, never
+        #: silently dropped) so the graph can never grow memory without limit.
+        self._edges: deque[GraphRel] = deque(maxlen=max_edges)
+        self._dropped_edges = 0
 
     def add_node(self, node: GraphNode) -> None:
         if len(self._nodes) >= self.max_nodes:
@@ -51,7 +56,14 @@ class KnowledgeGraph:
     def add_edge(self, rel: GraphRel) -> None:
         if rel.source not in self._nodes or rel.target not in self._nodes:
             return  # no inference from missing evidence
+        if len(self._edges) >= self._edges.maxlen:  # type: ignore[operator]
+            self._dropped_edges += 1
         self._edges.append(rel)
+
+    @property
+    def dropped_edges(self) -> int:
+        """Count of edges evicted because the edge ring was full."""
+        return self._dropped_edges
 
     def node(self, node_id: str) -> GraphNode | None:
         return self._nodes.get(node_id)

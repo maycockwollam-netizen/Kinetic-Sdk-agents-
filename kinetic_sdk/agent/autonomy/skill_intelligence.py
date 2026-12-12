@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass
 from typing import Any
 
@@ -34,15 +35,35 @@ class SkillRegistryResult:
 
 
 class SkillIntelligence:
-    """Registers/lists skills and selects by capability match with provenance."""
+    """Registers/lists skills and selects by capability match with provenance.
 
-    def __init__(self) -> None:
+    The audit trail is a bounded ring (``max_audit``); when full the oldest
+    entries are evicted. The skill map itself is bounded by explicit
+    registration.
+    """
+
+    DEFAULT_MAX_AUDIT = 500
+
+    def __init__(self, max_audit: int = DEFAULT_MAX_AUDIT) -> None:
+        if max_audit <= 0:
+            raise ValueError("max_audit must be positive")
         self._skills: dict[str, SkillInfo] = {}
-        self._audit: list[str] = []
+        self._audit: deque[str] = deque(maxlen=max_audit)
+        self._dropped = 0
 
     def register(self, skill: SkillInfo) -> None:
         self._skills[skill.name] = skill
-        self._audit.append(f"registered {skill.name}")
+        self._append_audit(f"registered {skill.name}")
+
+    def _append_audit(self, entry: str) -> None:
+        if len(self._audit) >= self._audit.maxlen:  # type: ignore[operator]
+            self._dropped += 1
+        self._audit.append(entry)
+
+    @property
+    def dropped(self) -> int:
+        """Count of audit entries evicted because the ring was full."""
+        return self._dropped
 
     def validate(self, name: str) -> bool:
         s = self._skills.get(name)
@@ -56,7 +77,7 @@ class SkillIntelligence:
                                        capabilities=a.capabilities, requirements=a.requirements,
                                        version=a.version, enabled=True, provenance=a.provenance,
                                        requires_permission=a.requires_permission)
-        self._audit.append(f"enabled {name}")
+        self._append_audit(f"enabled {name}")
         return True
 
     def select(self, required_capabilities: list[str], required_permissions: set[str] | None = None) -> SkillRegistryResult:

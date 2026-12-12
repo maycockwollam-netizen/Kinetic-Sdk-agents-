@@ -62,7 +62,9 @@ from kinetic_sdk.agent.checkpoint_store import CheckpointRecord, CheckpointStore
 from kinetic_sdk.agent.classifier import TaskClassifier
 from kinetic_sdk.agent.effort import Effort, EffortContext, EffortPolicy
 from kinetic_sdk.agent.engine_integration import (
+    AutonomyActionTaken,
     build_security_context,
+    consume_autonomy_decision,
     enforce_tool_security,
     feedback_store_for,
     record_execution_feedback,
@@ -310,6 +312,8 @@ class AsyncAgent:
         agent_id: str = "",
         execution_feedback_limit: int = 200,
         multi_agent_participants: Iterable[Any] | None = None,
+        autonomy_replan_limit: int = 3,
+        autonomy_timeout: float | None = None,
     ) -> None:
         if isinstance(llm, AsyncLLMClient):
             self.llm: AsyncLLMClient = llm
@@ -513,6 +517,16 @@ class AsyncAgent:
         self.exec_result: Any | None = None
         self.autonomy = autonomy
         self.autonomy_result: Any | None = None
+        self.autonomy_action: Any | None = None
+        self.autonomy_stopped = False
+        if autonomy_replan_limit < 0:
+            raise ValueError("autonomy_replan_limit must be >= 0")
+        self.autonomy_replan_limit = autonomy_replan_limit
+        if autonomy_timeout is not None and autonomy_timeout <= 0:
+            raise ValueError("autonomy_timeout must be positive when set")
+        self.autonomy_timeout = autonomy_timeout
+        self._replan_used = 0
+        self._replan_pending = False
         self.multi_agent = multi_agent
         self.multi_agent_result: Any | None = None
         self.multi_agent_participants: list[Any] | None = (
@@ -744,6 +758,10 @@ class AsyncAgent:
             )
             await self._classify_and_route(user_message)
             self._pending_reflection = False
+            self.autonomy_action = None
+            self.autonomy_stopped = False
+            self._replan_used = 0
+            self._replan_pending = False
             self.plan = await self._create_plan(user_message)
             if self.plan is not None:
                 self.state.metadata["plan"] = self.plan.to_prompt()
@@ -759,6 +777,18 @@ class AsyncAgent:
                 "agent.run_started",
                 {"mode": self.mode.value, "tools": list(self._tools), "max_iterations": self.max_iterations},
             )
+            if self.autonomy_stopped:
+                # Autonomy proposed STOP before any work — end the run gracefully
+                # with no fabricated answer.
+                await self._emit("agent.autonomy_stop", {"stage": "start"})
+                final_text = ""
+                await self._trigger_hooks(
+                    HookPoint.AFTER_RUN,
+                    HookContext(point=HookPoint.AFTER_RUN, run_id=self._run_id, final_text=final_text),
+                )
+                await self._emit("agent.run_finished", {"final_text": final_text, "mode": self.mode.value})
+                self.last_result = self._build_result(final_text=final_text)
+                return final_text
 
         else:
             # Crash-resume path: reuse the plan restored from a checkpoint so
@@ -1001,6 +1031,9 @@ class AsyncAgent:
                 logger.info("Agent run cancelled at iteration %d", iteration)
                 await self._emit("agent.cancelled", {"iteration": iteration})
                 return final_text
+            # Honour a pending Autonomy REPLAN proposal (bounded per run)
+            # before the next turn so the refreshed plan drives it.
+            await self._maybe_replan()
             await self._emit("agent.turn_started", {"iteration": iteration, "mode": self.mode.value})
             await self._maybe_compact_context()
             hook_results = await self._trigger_hooks(
@@ -1166,10 +1199,15 @@ class AsyncAgent:
             any_error = await self._execute_tool_calls(response.tool_calls)
             last_had_tool_calls = bool(response.tool_calls)
             self._pending_reflection = any_error
-            await self._run_autonomy_round(
+            autonomy_action = await self._run_autonomy_round(
                 self._first_user_message() or "Continue the current task",
                 stage="round",
             )
+            if autonomy_action is not None and autonomy_action.action == "stop":
+                # A STOP proposal is honoured gracefully: the run ends with the
+                # best final answer produced so far (never fabricated).
+                await self._emit("agent.autonomy_stop", {"stage": "round", "iteration": iteration})
+                return final_text
             await self._maybe_inject_tool_error_guidance(any_error)
             await self._persist_state()
 
@@ -1428,19 +1466,46 @@ class AsyncAgent:
 
         Mirrors the sync agent; the engine code itself is synchronous, so it is
         bridged with ``asyncio.to_thread`` to keep the event loop responsive.
-        Fail-soft: a raising engine never crashes the run.
+        Fail-soft: a raising engine never crashes the run. An initial Autonomy
+        STOP proposal ends the run before any work is admitted.
         """
         await self._run_autonomy_round(task_hint, stage="start")
+        if getattr(self.autonomy_action, "action", None) == "stop":
+            self.autonomy_stopped = True
+            return
         await self._run_multi_agent_stage(task_hint)
 
-    async def _run_autonomy_round(self, task_hint: str, *, stage: str = "round") -> None:
-        """Invoke the configured autonomy orchestrator (advisory, fail-soft)."""
-        if self.autonomy is None:
-            return
+    async def _invoke_autonomy(self, task_hint: str) -> Any | None:
+        """Run the autonomy stage, optionally under a wall-clock timeout."""
+        if self.autonomy_timeout is None:
+            return await asyncio.to_thread(run_autonomy_stage, self, task=task_hint)
         try:
-            result = await asyncio.to_thread(run_autonomy_stage, self, task=task_hint)
+            return await asyncio.wait_for(
+                asyncio.to_thread(run_autonomy_stage, self, task=task_hint),
+                timeout=self.autonomy_timeout,
+            )
+        except asyncio.TimeoutError:
+            logger.warning("Autonomy stage timed out after %.2fs", self.autonomy_timeout)
+            await self._emit("agent.autonomy_timed_out", {"timeout": self.autonomy_timeout})
+            return None
+
+    async def _run_autonomy_round(self, task_hint: str, *, stage: str = "round") -> AutonomyActionTaken | None:
+        """Invoke the autonomy orchestrator and CONSUME its proposal (advisory).
+
+        Mirrors the sync agent exactly: the proposal is mapped through
+        :func:`consume_autonomy_decision` into a safe, bounded Agent Core
+        action. Agent Core decides — autonomy never executes tools, never
+        grants permissions, never mutates the security context and never
+        exceeds the run budget.
+        """
+        if self.autonomy is None:
+            return None
+        try:
+            result = await self._invoke_autonomy(task_hint)
             if result is None:
-                return
+                return None
+            action = consume_autonomy_decision(result)
+            self.autonomy_action = action
             await self._emit(
                 "agent.autonomy_ran",
                 {
@@ -1451,12 +1516,47 @@ class AsyncAgent:
                     "graph_nodes": getattr(result, "graph_nodes", 0),
                 },
             )
+            await self._emit(
+                "agent.autonomy_decision",
+                {"stage": stage, "decision": action.decision, "action": action.action,
+                 "handled": action.handled, "reason": redact_secrets(action.reason)},
+            )
+            if action.action == "stop":
+                self._replan_pending = False
+            elif action.action == "replan":
+                self._replan_pending = True
+            elif action.action == "unsupported":
+                self._replan_pending = False
+            return action
         except Exception as exc:  # noqa: BLE001 - autonomy is advisory
             logger.exception("Autonomy stage failed")
             await self._emit(
                 "agent.engine_stage_failed",
                 {"stage": "autonomy", "error": redact_secrets(f"{type(exc).__name__}: {exc}")},
             )
+            return None
+
+    async def _maybe_replan(self) -> None:
+        """Honour a pending Autonomy REPLAN proposal, bounded per run."""
+        if not self._replan_pending:
+            return
+        self._replan_pending = False
+        if getattr(self, "planner", None) is None:
+            await self._emit("agent.autonomy_replan_ignored", {"reason": "no planner configured"})
+            return
+        if self._replan_used >= self.autonomy_replan_limit:
+            await self._emit("agent.autonomy_replan_ignored",
+                             {"reason": f"replan budget exhausted ({self.autonomy_replan_limit})"})
+            return
+        task = self._first_user_message() or "Continue the current task"
+        plan = await self._create_plan(task)
+        if plan is None:
+            await self._emit("agent.autonomy_replan_ignored", {"reason": "planner returned no plan"})
+            return
+        self.plan = plan
+        self.state.metadata["plan"] = plan.to_prompt()
+        self._replan_used += 1
+        await self._emit("agent.autonomy_replanned", {"attempt": self._replan_used})
 
     async def _run_multi_agent_stage(self, objective: str) -> None:
         """Invoke the configured multi-agent orchestrator (advisory, fail-soft)."""
