@@ -1,0 +1,1 @@
+# Backward compatible: all Phase-3 additions opt-in; existing Agent/AsyncAgent/ CLI work unchanged.

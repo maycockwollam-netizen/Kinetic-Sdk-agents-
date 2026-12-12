@@ -6,6 +6,16 @@ All notable changes to `kinetic-agent-sdk`. Format loosely follows
 ## [Unreleased]
 
 ### Added
+- **Phase 3 — Enterprise Autonomous Agent Platform (PR #207-#210)** —
+  `kinetic_sdk/agent/platform/` adds four advisory components: Enterprise
+  Security (`enterprise_security/`, Principal/SecurityContext + deny-by-default
+  policy + tenant guardrail + audit; policy failure denies), Observability &
+  Operations (`operations/`, bounded metrics + health + diagnostics + alerting),
+  Integration & Protocol (`integrations/`, MCP + A2A adapters with
+  untrusted-external validation), and `AgentPlatform` (`platform/`, typed
+  config + DI + deterministic lifecycle + profiles + ready()). Reuses existing
+  permission/governance/MCP/observability. See
+  `docs/architecture/enterprise_agent_platform/` + ADR-0009.
 - **Phase 2 — Enterprise Multi-Agent System (PR #202-#206)** —
   `kinetic_sdk/agent/multi_agent/` adds five advisory engines over one system:
   Collaboration (#202, identity + shared context + conflict classification),

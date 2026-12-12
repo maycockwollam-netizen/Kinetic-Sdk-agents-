@@ -1,0 +1,1 @@
+# Overview: EnterpriseSecurity (authorization+audit+tenant), Operations (metrics/health/diagnostics/alerting), Integrations (MCP/A2A adapters, untrusted-external), AgentPlatform (config/DI/lifecycle/profiles/health).

@@ -1,0 +1,1 @@
+# A2AAdapter local peer (documented protocol subset); agent discovery/card/submit/status; unknown peer rejected; protocol version explicit.

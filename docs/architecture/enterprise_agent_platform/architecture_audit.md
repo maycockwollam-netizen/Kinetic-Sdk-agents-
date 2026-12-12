@@ -1,0 +1,1 @@
+# Audit: baseline main = master (#189-#195 merged). Reused Agent Core/permission/governance/MCP/observability. Missing -> enterprise security, operations, integrations(MCP/A2A), platform. No duplicate systems.

@@ -1,0 +1,1 @@
+# Security: deny-by-default + allowlist policy processors; policy evaluation failure never grants; unused authorization -> deny; audit records.

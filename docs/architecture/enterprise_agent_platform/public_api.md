@@ -1,0 +1,1 @@
+# Importable from kinetic_sdk.agent.<engine>; AgentPlatform(opt-in); direct Agent/AsyncAgent unchanged.

@@ -1,0 +1,1 @@
+# Health states (HEALTHY/DEGRADED/UNHEALTHY/UNKNOWN); DiagnosticsReport; safe operational controls (drain/shutdown require auth).

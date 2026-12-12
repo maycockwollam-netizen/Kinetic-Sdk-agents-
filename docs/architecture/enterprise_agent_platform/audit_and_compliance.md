@@ -1,0 +1,1 @@
+# AuditRecord (action/actor/resource/decision/reason/correlation/policy_version); no unrestricted secret logging.

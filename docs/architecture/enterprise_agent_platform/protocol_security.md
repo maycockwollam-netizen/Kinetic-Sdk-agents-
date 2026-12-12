@@ -1,0 +1,1 @@
+# External agents untrusted: identity/capability/input/output validation; never override system prompts/policy; invalid schema/unknown identity/oversized payload rejected.

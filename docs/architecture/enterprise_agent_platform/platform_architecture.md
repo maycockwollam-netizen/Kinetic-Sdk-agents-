@@ -1,0 +1,1 @@
+# AgentPlatform composition layer (no business logic); DI overrides; lifecycle; profiles; health/readiness.

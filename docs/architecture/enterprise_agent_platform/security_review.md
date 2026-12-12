@@ -1,0 +1,1 @@
+# No permission/approval bypass; policy-failure denies; cross-tenant rejected; secrets not logged; stale ownership not applicable (no stale lease here).

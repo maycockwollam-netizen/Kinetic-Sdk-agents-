@@ -1,0 +1,1 @@
+# Principal (agent/user/service/tenant) + SecurityContext propagated; explicit deny; least privilege; parent-child delegation boundary; never trusts claimed identity in messages.

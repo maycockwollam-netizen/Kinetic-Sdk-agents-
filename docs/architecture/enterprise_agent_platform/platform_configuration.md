@@ -1,0 +1,1 @@
+# Typed PlatformConfig (profile/defaults/security/operations/protocols/multi_agent/resources) + validation; no secrets in serialized output.

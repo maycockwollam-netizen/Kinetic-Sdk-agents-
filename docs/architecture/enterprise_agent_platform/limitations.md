@@ -1,0 +1,1 @@
+# Multi-tenant isolation strong only as storage allows; A2A is a documented local subset; MCP real invocation host-wired; cross-host deferred.
