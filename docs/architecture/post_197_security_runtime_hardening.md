@@ -111,8 +111,9 @@ unknown resource could pass the tenant-ownership check.
 
 * `TenantScoped` distinguishes three explicit states: unknown (never
   registered) → **DENY by default** (`fail_closed=True`); public
-  (`register_public`) → accessible to any tenant principal; tenant-scoped
-  (`register`) → accessible only to its owning tenant.
+  (`register_public`) → accessible to any **registered** tenant principal
+  (see the Post-198 hotfix below — it never bypasses tenant validation);
+  tenant-scoped (`register`) → accessible only to its owning tenant.
 * `can_access` never passes an empty tenant id, and a caller **cannot**
   self-declare a resource public at call time — only owner-level
   `register_public` does.
@@ -341,3 +342,103 @@ Every bound is tested in `tests/test_post197_security_runtime_hardening.py`.
 
 No blanket "fully integrated", "production ready" or "enterprise ready" claim is
 made anywhere the code/tests do not prove it.
+
+## Post-198 Tenant & Identity Security Hotfix
+
+A narrow, focused follow-up (PR #199) closing two verified security gaps that
+were still reachable after PR #198. Reader scope: `EnterpriseSecurity` /
+`TenantScoped` / `A2AAdapter` / `MCPAdapter` / sync+async agent integration.
+Focused suite: `tests/test_post198_tenant_identity_security.py` (43 tests).
+
+### 1. Root causes
+
+1. **Tenant scope bypass via `require_tenant=False`.** In
+   `EnterpriseSecurity.authorize`, the tenant-scope block only ran
+   `if require_tenant_scope and ctx.principal.tenant_id` — so a missing or
+   empty tenant *skipped* the checks entirely when only `require_tenant_scope`
+   was set (exactly the A2A/MCP call path, which passed
+   `require_tenant_scope=True, require_tenant=False`). A public resource also
+   granted access to *any* (even unregistered) tenant id.
+2. **A2A principal identity was optional.** `A2AAdapter.submit` only compared
+   identities when a `principal` happened to be present with a *truthy* id —
+   a missing / empty / whitespace-only identity was effectively anonymous.
+
+### 2. Corrected tenant-scope semantics
+
+`require_tenant_scope=True` now validates tenant identity **independently of
+`require_tenant`**:
+
+1. A missing, empty, or whitespace-only tenant id is denied
+   (`validation:missing_tenant`).
+2. An **unregistered tenant** is denied (`validation:unknown_tenant`) — a
+   tenant is only *known* after `TenantScoped.register_tenant(tenant_id)` or
+   implicitly as the owner of a tenant-scoped resource (`register(...)`,
+   which marks its owner known). An attacker can no longer mint an arbitrary
+   tenant id.
+3. An unregistered (non-public) resource is denied (`validation:unknown_resource`).
+4. A resource owned by another tenant is denied (`validation:cross_tenant`).
+5. A **public resource still requires a registered tenant** — it never bypasses
+   tenant-identity or principal validation.
+
+`require_tenant_scope=False` (or the agent loop default, which only enables
+tenant scope when `security_require_tenant=True`) preserves the legacy
+single-tenant / non-tenant-scoped behaviour unchanged.
+
+### 3. Mandatory A2A principal identity validation
+
+`A2AAdapter.submit(peer, task, *, principal, correlation_id="")` now requires a
+**valid authenticated principal**. Before any authorization or side effect:
+
+1. Missing principal / missing id / empty id / whitespace-only id → denied
+   (`identity_required`).
+2. The normalized (trimmed) id must equal the registered `peer` → else denied
+   (`identity_mismatch`). A caller can never impersonate another peer.
+3. Tenant validation (via the security gate) must also succeed.
+4. Only then may the submission enter the inbox.
+
+The removed caller-controlled booleans (`allowed` / `authorized`) from PR #198
+remain removed and are **not** reintroduced.
+
+### 4. Authorization ordering
+
+For both A2A and MCP, authorization completes **before** any protected side
+effect, in the order: request structure → authenticated principal → identity →
+tenant → registered resource → policy → audit. A denial never reaches the
+inbox (A2A), never executes the tool (MCP), and never invokes transport.
+
+### 5. Sync/async coverage
+
+The A2A and MCP adapters are shared by `agent.py` (sync) and `async_agent.py`
+(async) — there is no separate async adapter API, so the same hardened path is
+exercised by both execution modes. Parity is verified end-to-end through the
+real `Agent` and `AsyncAgent` loops
+(`test_sync_async_tenant_scope_parity_agent_loop`,
+`test_sync_async_authorized_tool_executes_parity`).
+
+### 6. Migration impact
+
+* `A2AAdapter.submit` now requires the `principal` keyword argument — callers
+  must provide a valid authenticated `Principal` whose id equals the target
+  `peer`.
+* Tenant-scope enforcement (`require_tenant_scope=True`, e.g. the A2A/MCP
+  security gate and the enterprise agent profile) now requires tenants to be
+  **registered**: either implicitly via `TenantScoped.register(resource,
+  tenant)` or explicitly via `register_tenant(tenant_id)` (needed for tenants
+  that only access public resources). Public resources no longer silently
+  accept arbitrary tenant ids.
+* These are security-motivated corrections; the failure mode is a hard,
+  audited DENY (never an allow).
+
+### 7. Tests and verification
+
+Focused suite `tests/test_post198_tenant_identity_security.py` (43 tests):
+missing/empty/whitespace/unknown tenant + principal; cross-tenant; unknown
+resource; public-resource-with-unregistered-tenant; direct-adapter invocation;
+denial-before-inbox / before-tool / before-transport; no caller-boolean
+override; sync/async parity; all PR #198 hardening tests still pass.
+
+Full suite after the change: **2452 passed / 15 skipped / 13 deselected /
+1 failed** (the single failure is the pre-existing `textual` TUI test
+`test_execution_trace.py::test_slash_trace_after_run`, unrelated). Ruff clean;
+mypy reports only the pre-existing `cli/` errors; compileall + import smoke +
+architecture (`sccs == 0`) all pass.
