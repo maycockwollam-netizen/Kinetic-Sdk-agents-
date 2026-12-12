@@ -28,6 +28,7 @@ from kinetic_sdk.agent.platform import (
     PlatformProfile,
     validate_platform_config,
 )
+from kinetic_sdk.tool.base import ToolResult
 
 
 def _principal(name="a", caps=(), tenant=""):
@@ -132,8 +133,30 @@ def test_integration_registry_protocols():
 
 def test_mcp_adapter_respects_auth():
     a = MCPAdapter()
-    assert "error" in a.invoke("x", {}, allowed=False)
-    assert a.invoke("x", {}, allowed=True)["ok"] is True
+    assert a.invoke("x", {}, allowed=False)["error_type"] == "unauthorized"
+    # Without a real MCP runtime the adapter FAILS CLOSED (never fakes success).
+    res = a.invoke("x", {}, allowed=True)
+    assert res["ok"] is False and res["error_type"] == "not_configured"
+
+
+def test_mcp_adapter_dispatches_real_tool():
+    from kinetic_sdk.testing import MockTool
+
+    real = MockTool("mcp.remote", result=ToolResult(output="hello world"))
+    a = MCPAdapter(tools={"mcp.remote": real})
+    res = a.invoke("mcp.remote", {}, allowed=True)
+    assert res["ok"] is True and res["tool"] == "mcp.remote" and res["result"] == "hello world"
+    # unknown tool -> typed error, not a fabricated success
+    assert a.invoke("ghost", {}, allowed=True)["error_type"] == "unknown_tool"
+
+
+def test_mcp_adapter_authorizer_denies():
+    from kinetic_sdk.testing import MockTool
+
+    real = MockTool("mcp.remote", result=ToolResult(output="secret"))
+    a = MCPAdapter(tools={"mcp.remote": real})
+    res = a.invoke("mcp.remote", {}, allowed=True, authorizer=lambda t, args: False)
+    assert res["error_type"] == "unauthorized" and res["ok"] is False
 
 
 def test_a2a_unknown_peer_rejected():

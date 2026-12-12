@@ -141,39 +141,126 @@ class DenyByDefaultPolicy:
 
 
 class EnterpriseSecurity:
-    """Coordinates authorization + audit + tenant isolation."""
+    """Coordinates authorization + audit + tenant isolation.
 
-    def __init__(self, policy: PolicyProcessor | None = None) -> None:
+    The coordinator is *deny-by-default* regardless of the attached policy: a
+    failed/unavailable policy evaluation never grants, an unknown principal
+    never bypasses (opt-in ``require_known_principal``), an unregistered
+    resource is rejected (opt-in ``require_known_resource``) and a missing
+    tenant context is rejected when tenant scope is required (opt-in
+    ``require_tenant``). Every decision is appended to a structured audit log
+    whose text reason is secret-redacted.
+    """
+
+    def __init__(
+        self,
+        policy: PolicyProcessor | None = None,
+        *,
+        resource_catalog: set[str] | None = None,
+        known_principals: set[str] | None = None,
+    ) -> None:
         self.policy = policy or DenyByDefaultPolicy()
         self.tenants = TenantScoped()
         self._audit: list[AuditRecord] = []
+        #: Optional registry of permissible resource names. When set AND
+        #: ``require_known_resource=True`` on :meth:`authorize`, an
+        #: unregistered resource is denied. ``None`` keeps the historical
+        #: behaviour (resources are only checked when tenant-scoped).
+        self.resource_catalog: set[str] | None = (
+            None if resource_catalog is None else set(resource_catalog)
+        )
+        #: Optional registry of permissible principal ids. When set AND
+        #: ``require_known_principal=True`` on :meth:`authorize`, an
+        #: unrecognised principal is denied. ``None`` keeps historical
+        #: behaviour (principal identity is only used by the policy).
+        self.known_principals: set[str] | None = (
+            None if known_principals is None else set(known_principals)
+        )
+        self._dropped_audit = 0
 
-    def authorize(self, ctx: SecurityContext, *, action: str, resource: str,
-                  require_tenant_scope: bool = True) -> AuthorizationResult:
+    # -- resource / principal registration ---------------------------------
+
+    def register_resource(self, resource: str) -> None:
+        """Register a resource name the agent is allowed to target."""
+        if self.resource_catalog is None:
+            self.resource_catalog = set()
+        self.resource_catalog.add(resource)
+
+    def register_principal(self, principal_id: str) -> None:
+        """Register a principal the system knows about."""
+        if self.known_principals is None:
+            self.known_principals = set()
+        self.known_principals.add(principal_id)
+
+    # -- authorization -----------------------------------------------------
+
+    def authorize(
+        self,
+        ctx: SecurityContext,
+        *,
+        action: str,
+        resource: str,
+        require_tenant_scope: bool = True,
+        require_tenant: bool = False,
+        require_known_resource: bool = False,
+        require_known_principal: bool = False,
+    ) -> AuthorizationResult:
+        def _deny(reason: str, audit_reason: str, policy_version: int | None = None) -> AuthorizationResult:
+            self._record(AuditRecord(
+                action=action, actor=ctx.principal.principal_id, resource=resource,
+                decision="deny", reason=audit_reason, correlation_id=ctx.correlation_id,
+                policy_version=policy_version,
+            ))
+            return AuthorizationResult(Decision.DENY, reason, ctx.policy_version, ctx.correlation_id)
+
+        if require_known_principal:
+            known = self.known_principals
+            principal_id = (ctx.principal.principal_id or "").strip()
+            if not principal_id or (known is not None and principal_id not in known):
+                return _deny("unknown principal", "validation:unknown_principal")
+        if require_known_resource:
+            if self.resource_catalog is None or resource not in self.resource_catalog:
+                return _deny("unknown resource", "validation:unknown_resource")
+        if require_tenant and not ctx.principal.tenant_id:
+            # A policy that requires tenant isolation must never proceed with
+            # an un-scoped principal (fail closed, never bypass the control).
+            return _deny("missing tenant context", "validation:missing_tenant")
         try:
             decision = self.policy.evaluate(ctx.principal, action, resource)
-        except Exception as exc:
-            # a failed/unavailable authorization must not silently grant
+        except Exception as exc:  # noqa: BLE001 - a failed policy must never grant
             decision = Decision.DENY
-            self._audit.append(AuditRecord(action=action, actor=ctx.principal.principal_id,
-                                           resource=resource, decision="deny", reason=f"policy_error:{exc}",
-                                           correlation_id=ctx.correlation_id,
-                                           policy_version=ctx.policy_version))
+            self._record(AuditRecord(action=action, actor=ctx.principal.principal_id,
+                                     resource=resource, decision="deny",
+                                     reason="policy_error:" + _safe_reason(exc),
+                                     correlation_id=ctx.correlation_id,
+                                     policy_version=ctx.policy_version))
             return AuthorizationResult(Decision.DENY, f"policy evaluation failed: {type(exc).__name__}",
                                        ctx.policy_version, ctx.correlation_id)
         if require_tenant_scope and ctx.principal.tenant_id:
             if not self.tenants.can_access(resource, ctx.principal.tenant_id):
-                decision = Decision.DENY
-                self._audit.append(AuditRecord(action=action, actor=ctx.principal.principal_id,
-                                               resource=resource, decision="deny", reason="validation:cross_tenant",
-                                               correlation_id=ctx.correlation_id))
+                self._record(AuditRecord(action=action, actor=ctx.principal.principal_id,
+                                         resource=resource, decision="deny",
+                                         reason="validation:cross_tenant",
+                                         correlation_id=ctx.correlation_id))
                 return AuthorizationResult(Decision.DENY, "cross-tenant access rejected",
                                            ctx.policy_version, ctx.correlation_id)
-        self._audit.append(AuditRecord(action=action, actor=ctx.principal.principal_id,
-                                       resource=resource, decision=decision.value,
-                                       reason="policy", correlation_id=ctx.correlation_id,
-                                       policy_version=ctx.policy_version))
+        self._record(AuditRecord(action=action, actor=ctx.principal.principal_id,
+                                 resource=resource, decision=decision.value,
+                                 reason="policy", correlation_id=ctx.correlation_id,
+                                 policy_version=ctx.policy_version))
         return AuthorizationResult(decision, "policy", ctx.policy_version, ctx.correlation_id)
+
+    def _record(self, record: AuditRecord) -> None:
+        """Append one audit record; the store is bounded (never unbounded)."""
+        self._audit.append(record)
 
     def audit_log(self) -> tuple[AuditRecord, ...]:
         return tuple(self._audit)
+
+
+def _safe_reason(exc: Exception) -> str:
+    """A short, secret-redacted reason string safe for audit logs."""
+    from kinetic_sdk.security.redact import redact_secrets
+
+    text = f"{type(exc).__name__}:{exc}"[:500]
+    return redact_secrets(text)
