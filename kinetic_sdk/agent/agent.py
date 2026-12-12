@@ -46,6 +46,14 @@ from kinetic_sdk.agent.checkpoint_store import (
 )
 from kinetic_sdk.agent.classifier import DefaultClassifier, TaskClassifier
 from kinetic_sdk.agent.effort import Effort, EffortContext, EffortPolicy
+from kinetic_sdk.agent.engine_integration import (
+    build_security_context,
+    enforce_tool_security,
+    feedback_store_for,
+    record_execution_feedback,
+    run_autonomy_stage,
+    run_multi_agent_stage,
+)
 from kinetic_sdk.agent.execution import (
     circuit_is_open,
     enforce_parallel_thread_safety,
@@ -352,6 +360,15 @@ class Agent:
         execution_excellence: Any | None = None,
         autonomy: Any | None = None,
         multi_agent: Any | None = None,
+        security: Any | None = None,
+        security_context: Any | None = None,
+        security_require_tenant: bool = False,
+        security_require_known_resource: bool = False,
+        security_require_known_principal: bool = False,
+        agent_principal: Any | None = None,
+        agent_id: str = "",
+        execution_feedback_limit: int = 200,
+        multi_agent_participants: Iterable[Any] | None = None,
     ) -> None:
         self.llm = llm
         #: Optional persistence backend. When set (and no explicit ``state``
@@ -551,6 +568,37 @@ class Agent:
         self.autonomy_result: Any | None = None
         #: Optional Multi-Agent orchestrator (Phase 2, PR #202-#206), advisory.
         self.multi_agent = multi_agent
+        self.multi_agent_result: Any | None = None
+        self.multi_agent_participants: list[Any] | None = (
+            list(multi_agent_participants) if multi_agent_participants is not None else None
+        )
+        #: Unified enterprise security gate (P0). When set, every tool call is
+        #: authorized at the tool boundary BEFORE execution (the legacy
+        #: ``permission_policy`` gate must also pass — deny-by-default on
+        #: either). ``None`` preserves the historical behaviour exactly.
+        self.security = security
+        self.security_require_tenant = security_require_tenant
+        self.security_require_known_resource = security_require_known_resource
+        self.security_require_known_principal = security_require_known_principal
+        self.agent_id = agent_id
+        #: Propagated security context for this agent's tool calls. When no
+        #: context and no principal are supplied while a security gate is
+        #: active, the agent FAILS CLOSED (every tool call is denied).
+        self.security_context = security_context
+        if agent_principal is not None and security_context is None:
+            self.security_context = build_security_context(
+                agent_principal, correlation_id=self.agent_id or session_id
+            )
+        if security is not None and self.security_context is None:
+            self.security_context = None  # no identity => deny-all (safe default)
+        #: Bounded, structured execution-feedback store (auto-populated when
+        #: ``execution_excellence`` is configured). Ring buffer — old entries
+        #: drop off, memory stays bounded.
+        if execution_feedback_limit <= 0:
+            raise ValueError("execution_feedback_limit must be positive")
+        self.execution_feedback_limit = execution_feedback_limit
+        self._execution_feedback_store: Any = None
+        feedback_store_for(self, execution_feedback_limit)
         #: A task plan restored from a checkpoint before run() (crash resume);
         #: ``_setup_task_execution`` reuses it instead of planning afresh.
         self._restored_plan: TaskPlan | None = None
@@ -601,6 +649,11 @@ class Agent:
             if tool.name in self._tools:
                 raise ValueError(f"Duplicate tool name: {tool.name!r}")
             self._tools[tool.name] = tool
+        # Every registered tool becomes a known resource for the enterprise
+        # security gate (so an unknown tool name is denied by default).
+        if self.security is not None and self.security_require_known_resource:
+            for name in self._tools:
+                self.security.register_resource(name)
 
     # --- public API ---------------------------------------------------
 
@@ -612,6 +665,8 @@ class Agent:
         if tool.name in self._tools:
             raise ValueError(f"Duplicate tool name: {tool.name!r}")
         self._tools[tool.name] = tool
+        if self.security is not None and self.security_require_known_resource:
+            self.security.register_resource(tool.name)
 
     def tool_schemas(self) -> list[dict[str, Any]]:
         """Return the tool definitions to send to the model.
@@ -796,6 +851,13 @@ class Agent:
                 self.state.metadata.pop("plan", None)
             self._setup_task_execution(user_message)
 
+            # Controlled engine stages (opt-in, advisory): a configured
+            # autonomy orchestrator analyses the task state and a configured
+            # multi-agent orchestrator coordinates the bounded delegation
+            # metadata for this run. Neither executes tools nor grants
+            # permissions — Agent Core remains in charge of execution.
+            task_hint = user_message or self._first_user_message() or "Continue the current task"
+            self._run_engine_stages(task_hint)
             self._emit(
                 "agent.run_started",
                 {"mode": self.mode.value, "tools": list(self._tools), "max_iterations": self.max_iterations},
@@ -1213,6 +1275,10 @@ class Agent:
                 if self.answer_verifier is not None:
                     accepted, feedback = self._verify_final_answer(final_answer)
                     if not accepted:
+                        self._record_execution_feedback(
+                            kind="verification_failure",
+                            verification_failed=True,
+                        )
                         rejected_answer = (final_answer, feedback)
                         if verification_retries_left <= 0:
                             self._raise_answer_not_verified(final_answer, feedback)
@@ -1239,6 +1305,12 @@ class Agent:
             any_error = self._execute_tool_calls(response.tool_calls)
             last_had_tool_calls = bool(response.tool_calls)
             self._pending_reflection = any_error
+            # The autonomy orchestrator receives the latest execution results
+            # and re-proposes the next step (advisory; never executes tools).
+            self._run_autonomy_round(
+                self._first_user_message() or "Continue the current task",
+                stage="round",
+            )
             self._maybe_inject_tool_error_guidance(any_error)
             self._persist_state()
 
@@ -1317,6 +1389,9 @@ class Agent:
         self._emit(
             "agent.verification_exhausted",
             {"feedback": redact_secrets(feedback)},
+        )
+        self._record_execution_feedback(
+            kind="verification_failure", verification_failed=True
         )
         raise AnswerNotVerifiedError(answer, feedback)
 
@@ -1473,11 +1548,23 @@ class Agent:
     def _verification_problems(self) -> list[str]:
         return verification_problems(self.verification_evidence)
 
+    def _planning_task(self, user_message: str | None) -> str:
+        """The task text passed to planners/verifiers.
+
+        Carries the intelligence goal brief forward so goal constraints become
+        planning constraints (a hard constraint is never silently dropped by
+        planning). Falls back to the raw turn when no brief was produced.
+        """
+        base = user_message or self._first_user_message() or "Continue the current task"
+        if self._intelligence_brief:
+            return f"{self._intelligence_brief}\n\n{base}"
+        return base
+
     def _create_plan(self, user_message: str | None) -> Plan | None:
         """Create one opt-in plan, failing open if an extension is unhealthy."""
         if self.planner is None:
             return None
-        task = user_message or self._first_user_message() or "Continue the current task"
+        task = self._planning_task(user_message)
         try:
             plan = self.planner.create_plan(task, self.tool_schemas())
         except Exception as exc:  # noqa: BLE001 - an optional planner must not kill work
@@ -1491,6 +1578,99 @@ class Agent:
             return None
         self._emit("agent.plan_created", {"goal": plan.goal, "steps": list(plan.steps)})
         return plan
+
+    def _run_engine_stages(self, task_hint: str) -> None:
+        """Run the controlled, advisory engine stages once per fresh run.
+
+        Both stages are strictly fail-soft: a broken/raising engine never
+        crashes the run and never changes the task result — its failure is
+        surfaced as an ``agent.engine_stage_failed`` event.
+        """
+        self._run_autonomy_round(task_hint, stage="start")
+        self._run_multi_agent_stage(task_hint)
+
+    def _run_autonomy_round(self, task_hint: str, *, stage: str = "round") -> None:
+        """Invoke the configured autonomy orchestrator (advisory, fail-soft)."""
+        if self.autonomy is None:
+            return
+        try:
+            result = run_autonomy_stage(self, task=task_hint)
+            if result is None:
+                return
+            self._emit(
+                "agent.autonomy_ran",
+                {
+                    "stage": stage,
+                    "run_id": getattr(result, "run_id", None),
+                    "memory_hits": len(getattr(result, "memory", []) or []),
+                    "recommendations": len(getattr(result, "recommendations", ()) or ()),
+                    "graph_nodes": getattr(result, "graph_nodes", 0),
+                },
+            )
+        except Exception as exc:  # noqa: BLE001 - autonomy is advisory
+            logger.exception("Autonomy stage failed")
+            self._emit(
+                "agent.engine_stage_failed",
+                {"stage": "autonomy", "error": redact_secrets(f"{type(exc).__name__}: {exc}")},
+            )
+
+    def _run_multi_agent_stage(self, objective: str) -> None:
+        """Invoke the configured multi-agent orchestrator (advisory, fail-soft)."""
+        if self.multi_agent is None:
+            return
+        try:
+            result = run_multi_agent_stage(self, objective=objective)
+            if result is None:
+                return
+            collab = getattr(result, "collaboration", None)
+            self._emit(
+                "agent.multi_agent_started",
+                {
+                    "status": getattr(collab, "status", None),
+                    "participants": list(getattr(collab, "participants", []) or []),
+                    "delegations": len(getattr(result, "delegations", ()) or ()),
+                    "messages": getattr(result, "messages", 0),
+                },
+            )
+        except Exception as exc:  # noqa: BLE001 - multi-agent is advisory
+            logger.exception("Multi-agent stage failed")
+            self._emit(
+                "agent.engine_stage_failed",
+                {"stage": "multi_agent", "error": redact_secrets(f"{type(exc).__name__}: {exc}")},
+            )
+
+    def _record_execution_feedback(
+        self,
+        *,
+        kind: str,
+        tool_name: str | None = None,
+        result: Any | None = None,
+        retry_count: int = 0,
+        verification_failed: bool = False,
+    ) -> None:
+        """Record one structured execution outcome (automatic, fail-soft).
+
+        When ``execution_excellence`` is configured this runs automatically at
+        every tool outcome / verification failure — the caller never has to
+        remember :meth:`offer_execution_feedback`. A failure here never
+        affects the run.
+        """
+        try:
+            outcome = record_execution_feedback(
+                self,
+                kind=kind,
+                tool_name=tool_name,
+                result=result,
+                retry_count=retry_count,
+                verification_failed=verification_failed,
+            )
+            self.exec_result = outcome
+        except Exception as exc:  # noqa: BLE001 - feedback is advisory
+            logger.exception("Execution feedback failed")
+            self._emit(
+                "execution.feedback_failed",
+                {"kind": kind, "error": redact_secrets(f"{type(exc).__name__}: {exc}")},
+            )
 
     def _setup_task_execution(self, user_message: str | None) -> None:
         """Wire the optional task plan + journal for this run (opt-in)."""
@@ -1523,7 +1703,7 @@ class Agent:
         )
         if self.task_planner is None:
             return
-        task = user_message or self._first_user_message() or "Continue the current task"
+        task = self._planning_task(user_message)
         task_plan = create_task_plan_safe(self.task_planner, task, self.tool_schemas())
         if task_plan is None:
             self._emit("task.plan_failed", {"error": "task planner produced no plan"})
@@ -1639,6 +1819,14 @@ class Agent:
                 self._journal_recorder.task_cancelled()
             else:
                 self._journal_recorder.task_failed(outcome)
+        # Automatic terminal feedback for Execution Excellence: the run's
+        # lifecycle outcome is always observable, never silently dropped.
+        if outcome == "completed":
+            self._record_execution_feedback(kind="task_completed")
+        elif outcome == "cancelled":
+            self._record_execution_feedback(kind="task_cancelled")
+        else:
+            self._record_execution_feedback(kind="task_failed")
 
     def _verify_final_answer(self, answer: str) -> tuple[bool, str]:
         """Run the optional verifier, failing closed for an invalid verdict.
@@ -2104,6 +2292,22 @@ class Agent:
         self.audit_logger.log_tool_call(call.name, arguments, decision, _utcnow())
         if not decision.allowed:
             return None, arguments, self._deny_call(call, decision.reason, arguments)
+        # Unified enterprise security gate (P0): the legacy permission policy
+        # AND any configured EnterpriseSecurity must BOTH allow the call.
+        # A deny here is a hard authorization failure — no confirmation UX.
+        auth = enforce_tool_security(self, call.name, arguments)
+        if auth.configured and not auth.allowed:
+            self._emit(
+                "security.denied",
+                {
+                    "tool_name": call.name,
+                    "deny_kind": auth.deny_kind,
+                    "reason": redact_secrets(auth.reason),
+                },
+            )
+            return None, arguments, self._deny_call(
+                call, f"enterprise security denied: {auth.reason}", arguments
+            )
         confirmation = self._confirmation_status(call, arguments, decision)
         if decision.requires_confirmation and confirmation == "no_hook" and self.checkpoint_manager is not None:
             self._pending_confirmation = (call, dict(arguments), decision)
@@ -2149,6 +2353,15 @@ class Agent:
                 tool_input=arguments,
                 tool_result=result,
             ),
+        )
+        # Automatic structured feedback for Execution Excellence: every real
+        # tool outcome (success / failure / post-retry) is reported without
+        # the caller remembering to call offer_execution_feedback().
+        self._record_execution_feedback(
+            kind="tool_success" if not result.is_error else "tool_failure",
+            tool_name=call.name,
+            result=result,
+            retry_count=self._tool_attempts.get(call.id, 0),
         )
 
     def _run_tool(self, tool: Tool, arguments: dict[str, Any]) -> ToolResult:

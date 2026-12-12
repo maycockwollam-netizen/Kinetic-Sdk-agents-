@@ -8,6 +8,7 @@ existing Observability engine for events/traces; no duplicate infrastructure.
 from __future__ import annotations
 
 import threading
+from collections import deque
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
@@ -31,15 +32,45 @@ class HealthState(str, Enum):
 
 
 class Metrics:
-    """Thread-safe bounded counters."""
+    """Thread-safe, cardinality-bounded counters.
 
-    def __init__(self) -> None:
+    The number of distinct metric names is capped at ``max_names``. Counting a
+    NEW name beyond that bound is rejected (never silently growing memory, and
+    never silently dropping an existing metric); the rejection is exposed via
+    :meth:`rejected_names` so operators can observe it.
+    """
+
+    def __init__(self, max_names: int = 1024) -> None:
+        if max_names <= 0:
+            raise ValueError("max_names must be positive")
+        self._max_names = max_names
         self._counters: dict[str, int] = {}
+        #: Names rejected because the cardinality bound had been hit (kept so a
+        #: rejected metric is observable instead of silently lost).
+        self._rejected: set[str] = set()
         self._lock = threading.Lock()
 
-    def count(self, name: str, delta: int = 1) -> None:
+    @property
+    def max_names(self) -> int:
+        return self._max_names
+
+    def count(self, name: str, delta: int = 1) -> bool:
+        """Increment *name*; returns False when the new metric was rejected.
+
+        If the name already exists it is always counted (never drop an
+        established metric). A brand-new name at capacity is rejected.
+        """
         with self._lock:
+            if name not in self._counters and len(self._counters) >= self._max_names:
+                self._rejected.add(name)
+                return False
             self._counters[name] = self._counters.get(name, 0) + delta
+            return True
+
+    def rejected_names(self) -> tuple[str, ...]:
+        """Metric names rejected because the cardinality bound had been hit."""
+        with self._lock:
+            return tuple(sorted(self._rejected))
 
     def snapshot(self) -> dict[str, int]:
         with self._lock:
@@ -122,20 +153,41 @@ class Operations:
 
 
 class Alerting:
-    """In-memory, rule-based alert reporter (no external platform needed)."""
+    """In-memory, rule-based alert reporter with a BOUNDED store + retention.
 
-    def __init__(self) -> None:
-        self._alerts: list[str] = []
+    Alerts are kept in a ring buffer (``max_alerts``) so memory never grows
+    without limit; when full, the oldest alert is evicted (explicitly exposed
+    via the ``dropped`` counter — alerts are never silently lost).
+    """
+
+    def __init__(self, max_alerts: int = 200) -> None:
+        if max_alerts <= 0:
+            raise ValueError("max_alerts must be positive")
+        self._max_alerts = max_alerts
+        self._alerts: deque[str] = deque(maxlen=max_alerts)
+        self._dropped = 0
         self._lock = threading.Lock()
+
+    @property
+    def max_alerts(self) -> int:
+        return self._max_alerts
 
     def alert(self, condition: str, detail: str = "") -> None:
         with self._lock:
+            if len(self._alerts) >= self._max_alerts:
+                self._dropped += 1
             self._alerts.append(f"[{condition}] {detail}")
 
     @property
     def alerts(self) -> tuple[str, ...]:
         with self._lock:
             return tuple(self._alerts)
+
+    @property
+    def dropped(self) -> int:
+        """Count of alerts evicted because the retention bound was hit."""
+        with self._lock:
+            return self._dropped
 
     def rule(self, metric: str, value: int, threshold: int) -> bool:
         if metric == "task_failures" and value >= threshold:

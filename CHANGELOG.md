@@ -6,6 +6,56 @@ All notable changes to `kinetic-agent-sdk`. Format loosely follows
 ## [Unreleased]
 
 ### Added
+- **Agent Core — Unified Execution & Enterprise Integration Hardening** —
+  Wires the previously advisory engine modules into the real execution loop
+  (no new milestone / no new orchestration framework):
+  - `engine_integration` — shared, runtime-agnostic contracts used by BOTH the
+    sync Agent and the AsyncAgent (eliminates sync/async drift): unified
+    Enterprise Security at the tool boundary, autonomy / multi-agent stages,
+    and automatic, bounded execution feedback.
+  - **P0 Enterprise Security**: `Agent`/`AsyncAgent` now enforce
+    `EnterpriseSecurity` at the tool boundary (deny-by-default on BOTH the
+    legacy permission policy and the unified gate). New opt-in
+    `security*` constructor params; fail-closed on missing SecurityContext,
+    missing tenant, cross-tenant, unknown resource / unknown principal /
+    policy error; child-agent principals can never exceed their parent's
+    capabilities. Audit reasons are secret-redacted.
+  - **P1 Autonomy**: a configured `AutonomyOrchestrator` is actually invoked
+    at run start and after every tool round (advisory, fail-soft, emits
+    `agent.autonomy_ran`).
+  - **P1 Multi-Agent**: a configured `MultiAgentOrchestrator` is actually
+    invoked at run start (advisory coordination metadata only; emits
+    `agent.multi_agent_started`).
+  - **P1 Execution feedback**: automatic, structured, bounded feedback to
+    Execution Excellence on tool success / failure / timeout / retry,
+    verification failure, and task terminal outcomes; bounded ring-buffer
+    store (`execution_feedback_limit`), redacted, fail-soft.
+  - **P1 Unified pipeline**: the intelligence goal brief is carried into
+    planning input (`_planning_task`) so goal constraints become planning
+    constraints; invariants documented and testable.
+  - **P1/P2 Enterprise Platform**: `create_agent` propagates security +
+    security context; `start()` can no longer fabricate READY after shutdown
+    or a closed Operations runtime; `ready()` requires the ops runtime open.
+  - **P2 Async Intelligence**: the sync intelligence / autonomy / multi-agent /
+    feedback engines are bridged with `asyncio.to_thread` so they never block
+    the async event loop.
+  - **MCP** `MCPAdapter` fails closed (typed `not_configured` error) when no
+    real MCP tool set is attached; dispatches real tools when configured.
+    **A2A** adapter inbox is bounded (backpressure) with inbox authorization.
+  - **Operations**: `Metrics` bounded cardinality (rejected names observable),
+    `Alerting` bounded retention (dropped count observable).
+  - Tests: `tests/test_agent_core_integration.py` (real execution path with
+    controlled fake tools/engines). Docs:
+    `docs/architecture/unified_execution_integration_hardening.md`.
+
+### Changed
+- `MCPAdapter.invoke(...)` no longer returns a fabricated `{"ok": True}` when
+  unconfigured; it fails closed (typed `not_configured` error). Callers that
+  relied on the simulated success must configure a real MCP tool set.
+- `Metrics` / `Alerting` now enforce explicit cardinality / retention bounds.
+- `architecture_baseline.json` regenerated for the new shared integration
+  module (0 new cycles; additive cross-engine imports only).
+
 - **Phase 3 — Enterprise Autonomous Agent Platform (PR #207-#210)** —
   `kinetic_sdk/agent/platform/` adds four advisory components: Enterprise
   Security (`enterprise_security/`, Principal/SecurityContext + deny-by-default

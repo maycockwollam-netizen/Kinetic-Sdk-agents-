@@ -74,6 +74,7 @@ class AgentPlatform:
         config: PlatformConfig | None = None,
         *,
         security: EnterpriseSecurity | None = None,
+        security_context: Any | None = None,
         operations: Operations | None = None,
         integrations: IntegrationRegistry | None = None,
     ) -> None:
@@ -83,9 +84,11 @@ class AgentPlatform:
             raise ValueError("; ".join(problems))
         # dependency injection: callers may override each component
         self.security = security
+        self.security_context = security_context
         self.operations = operations
         self.integrations = integrations
         self._lifecycle = PlatformLifecycle.UNINITIALIZED
+        self._shutdown = False
         self._providers: dict[str, Callable[[], Any]] = {}
 
     # -- lifecycle (deterministic, idempotent) ----------------------------
@@ -102,6 +105,17 @@ class AgentPlatform:
             self.integrations.register(A2AAdapter())
 
     def start(self) -> None:
+        """Move to STARTED, refusing to fabricate a READY state after shutdown.
+
+        A platform that was shut down (or whose Operations runtime was closed)
+        cannot be restarted into a phoney READY: ``start()`` becomes a no-op and
+        the lifecycle stays terminal. This prevents "restart after shutdown"
+        from presenting a fake readiness to Operations or downstream callers.
+        """
+        if self._shutdown:
+            return  # restart after shutdown is not allowed (no fake READY)
+        if self.operations is not None and not self.operations.control.open:
+            return  # underlying ops runtime is closed -> cannot be ready
         self.initialize()
         self._lifecycle = PlatformLifecycle.STARTED
 
@@ -112,8 +126,11 @@ class AgentPlatform:
         return status
 
     def ready(self) -> bool:
-        return self._lifecycle is PlatformLifecycle.STARTED and (
-            not self.config.enable_security or self.security is not None
+        ops_ok = self.operations is None or self.operations.control.open
+        return (
+            self._lifecycle is PlatformLifecycle.STARTED
+            and (not self.config.enable_security or self.security is not None)
+            and ops_ok
         )
 
     def diagnostics(self) -> dict[str, Any]:
@@ -134,6 +151,7 @@ class AgentPlatform:
         return True
 
     def shutdown(self) -> None:
+        self._shutdown = True
         self._lifecycle = PlatformLifecycle.STOPPED
         if self.operations is not None:
             self.operations.shutdown(authorized=True)  # platform-owned, authorized
@@ -142,11 +160,28 @@ class AgentPlatform:
         self.shutdown()
 
     def create_agent(self, llm: Any, **kwargs: Any) -> Any:
-        """Build an Agent/AsyncAgent with platform default overrides (DI)."""
+        """Build an Agent/AsyncAgent with platform defaults (DI).
+
+        The platform propagates its EnterpriseSecurity into every created
+        agent (with the caller-supplied security context, or a platform-scope
+        context derived from the caller's principal). ``async_agent=True``
+        builds an :class:`AsyncAgent` instead.
+        """
         from kinetic_sdk.agent.agent import Agent
+        from kinetic_sdk.agent.async_agent import AsyncAgent
 
         merged = {**self.config.agent_defaults, **kwargs}
-        return Agent(llm=llm, permission_policy=merged.pop("permission_policy", None), **merged)
+        permission_policy = merged.pop("permission_policy", None)
+        is_async = bool(merged.pop("async_agent", False))
+        cls = AsyncAgent if is_async else Agent
+        builder = cls(llm=llm, permission_policy=permission_policy, **merged)
+        # Even when the caller passed an explicit policy, the platform must not
+        # silently disable the unified security gate.
+        if builder.security is None and self.security is not None:
+            builder.security = self.security
+            if builder.security_context is None:
+                builder.security_context = self.security_context
+        return builder
 
     def register_provider(self, name: str, factory: Callable[[], Any]) -> None:
         self._providers[name] = factory
