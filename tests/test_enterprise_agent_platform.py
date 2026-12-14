@@ -41,8 +41,12 @@ def _principal(name="a", caps=(), tenant=""):
 def test_security_deny_by_default_and_allowlist():
     sec = EnterpriseSecurity(DenyByDefaultPolicy({("git", "push", "repo/x")}))
     ctx = SecurityContext(_principal(caps=("git",)))
-    assert sec.authorize(ctx, action="push", resource="repo/x").allowed is True
-    assert sec.authorize(ctx, action="push", resource="repo/other").decision is Decision.DENY
+    # ``require_tenant_scope=False``: this is a POLICY (allowlist) test, not a
+    # tenant-isolation one, so tenant-scope enforcement is not exercised here.
+    assert sec.authorize(ctx, action="push", resource="repo/x",
+                         require_tenant_scope=False).allowed is True
+    assert sec.authorize(ctx, action="push", resource="repo/other",
+                         require_tenant_scope=False).decision is Decision.DENY
 
 
 def test_security_policy_failure_denies_never_grants():
@@ -52,7 +56,7 @@ def test_security_policy_failure_denies_never_grants():
 
     sec = EnterpriseSecurity(Broken())
     assert sec.authorize(SecurityContext(_principal()),
-                         action="x", resource="y").decision is Decision.DENY
+                         action="x", resource="y", require_tenant_scope=False).decision is Decision.DENY
     assert any("policy_error" in r.reason for r in sec.audit_log())
 
 
@@ -181,12 +185,16 @@ def test_a2a_unknown_peer_rejected():
     a = A2AAdapter()
     a.register_peer("peer1", {"name": "peer1"})
     assert a.discover() == ["peer1"]
-    assert a.submit("ghost", {})["status"] == "error"
-    # A registered peer still needs a trust decision: NO authorizer -> DENY.
-    assert a.submit("peer1", {})["status"] == "error"
-    # With an authorizer that allows, the registered peer's submit is accepted.
+    assert a.submit("ghost", {}, principal=_principal("ghost"))["status"] == "error"
+    # A registered peer still needs a valid authenticated principal identity:
+    # missing identity (explicit None) -> DENY even before the authorizer runs.
+    assert a.submit("peer1", {}, principal=None)["status"] == "error"
+    # A mismatched identity is denied even with an allowing authorizer.
     a.authorizer = lambda peer, task: True
-    assert a.submit("peer1", {})["status"] == "accepted"
+    assert a.submit("peer1", {}, principal=_principal("other"))["status"] == "error"
+    # With the matching authenticated principal + an allowing authorizer, the
+    # registered peer's submit is accepted.
+    assert a.submit("peer1", {}, principal=_principal("peer1"))["status"] == "accepted"
 
 
 def test_external_validation_rejects_unknown_identity():

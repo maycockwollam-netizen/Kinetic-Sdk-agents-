@@ -94,14 +94,14 @@ def _events_of(agent, needle: str) -> list[str]:
 def test_a2a_authorizer_allow_accepts_into_inbox():
     a = A2AAdapter(authorizer=lambda peer, task: True)
     a.register_peer("peer1", {})
-    assert a.submit("peer1", {"t": 1})["status"] == "accepted"
+    assert a.submit("peer1", {"t": 1}, principal=_principal("peer1"))["status"] == "accepted"
     assert len(a.received) == 1
 
 
 def test_a2a_authorizer_deny_rejects_and_never_inboxes():
     a = A2AAdapter(authorizer=lambda peer, task: False)
     a.register_peer("peer1", {})
-    res = a.submit("peer1", {"t": 1})
+    res = a.submit("peer1", {"t": 1}, principal=_principal("peer1"))
     assert res["status"] == "error" and res["reason"] == "authorization_denied"
     assert len(a.received) == 0
 
@@ -109,7 +109,7 @@ def test_a2a_authorizer_deny_rejects_and_never_inboxes():
 def test_a2a_missing_authorizer_default_deny():
     a = A2AAdapter()
     a.register_peer("peer1", {})
-    assert a.submit("peer1", {})["status"] == "error"
+    assert a.submit("peer1", {}, principal=_principal("peer1"))["status"] == "error"
     assert len(a.received) == 0
 
 
@@ -119,7 +119,7 @@ def test_a2a_caller_cannot_self_confirm_with_authorized_flag():
     # caller claim.
     a = A2AAdapter(authorizer=lambda peer, task: False)
     a.register_peer("peer1", {})
-    assert a.submit("peer1", {}, principal=None)["status"] == "error"
+    assert a.submit("peer1", {}, principal=_principal("peer1"))["status"] == "error"
     assert len(a.received) == 0
 
 
@@ -128,7 +128,7 @@ def test_a2a_missing_identity_denied_with_security_gate():
     a = A2AAdapter(security=sec)
     a.register_peer("peer1", {})
     # No principal identity -> no authorization is possible -> DENY.
-    assert a.submit("peer1", {})["status"] == "error"
+    assert a.submit("peer1", {}, principal=None)["status"] == "error"
     assert len(a.received) == 0
 
 
@@ -142,7 +142,7 @@ def test_a2a_identity_mismatch_rejected():
 
 def test_a2a_unknown_peer_rejected():
     a = A2AAdapter(authorizer=lambda peer, task: True)
-    assert a.submit("ghost", {})["status"] == "error"
+    assert a.submit("ghost", {}, principal=_principal("ghost"))["status"] == "error"
 
 
 def test_a2a_tenant_mismatch_denied():
@@ -170,20 +170,23 @@ def test_a2a_authorization_exception_fails_closed():
 
     a = A2AAdapter(authorizer=Boom())
     a.register_peer("peer1", {})
-    assert a.submit("peer1", {})["status"] == "error"
+    assert a.submit("peer1", {}, principal=_principal("peer1"))["status"] == "error"
     assert len(a.received) == 0
 
 
 def test_a2a_child_privilege_escalation_denied():
     parent = _principal(name="parent", caps=("work",), tenant="t1")
     child = derive_child_principal(parent, "child", capabilities=())
+    # The child claims the peer's own authenticated identity (mandatory A2A
+    # contract) but holds none of the parent's 'work' capability -> the
+    # security gate denies the submit; the child cannot escalate via A2A.
+    child_claiming_peer = Principal("peer1", IdentityKind.AGENT,
+                                    capabilities=child.capabilities, tenant_id="t1")
     sec = _sec({("work", "a2a:submit", "peer1")}, tenant_map={"peer1": "t1"})
     a = A2AAdapter(security=sec)
     a.register_peer("peer1", {})
-    # The child holds none of the parent's 'work' capability -> the security
-    # gate denies the submit; the child cannot escalate via A2A.
     assert child.capabilities == ()
-    res = a.submit("peer1", {"t": 1}, principal=child)
+    res = a.submit("peer1", {"t": 1}, principal=child_claiming_peer)
     assert res["status"] == "error"
     assert len(a.received) == 0
 
@@ -197,7 +200,8 @@ def test_a2a_denial_is_audited_redacted():
 
     a = A2AAdapter(authorizer=Boom(), audit=audited.append)
     a.register_peer("peer1", {})
-    a.submit("peer1", {"secret": "ghp_ABCDEFGHIJKLMNOPQRST0123456789AB"})
+    a.submit("peer1", {"secret": "ghp_ABCDEFGHIJKLMNOPQRST0123456789AB"},
+             principal=_principal("peer1"))
     assert audited, "denial must be audited"
     joined = str(audited)
     assert "a2a.authorization_denied" in joined
@@ -363,12 +367,16 @@ def test_tenant_unknown_resource_fail_closed():
     assert ts.can_access("ghost", "t1") is False  # never treated as valid
     ts.register_public("pub")
     assert ts.known("pub") is True
+    # A public resource is accessible, but the tenant must itself be registered.
+    assert ts.can_access("pub", "anonymous") is False  # unregistered tenant denied
+    ts.register_tenant("t1")
     assert ts.can_access("pub", "t1") is True
 
 
 def test_tenant_missing_tenant_denied():
     ts = TenantScoped()
     ts.register("repo/x", "t1")
+    ts.register_public("pub")
     assert ts.can_access("repo/x", "") is False
     assert ts.can_access("pub", "") is False  # public still requires a tenant
 
@@ -377,6 +385,10 @@ def test_tenant_public_resource_accessible():
     ts = TenantScoped()
     ts.register_public("catalog")
     assert ts.is_public("catalog")
+    # A public resource requires a REGISTERED tenant — it never bypasses tenant
+    # validation.
+    assert ts.can_access("catalog", "not-a-tenant") is False
+    ts.register_tenant("t9")
     assert ts.can_access("catalog", "t9") is True
 
 
@@ -390,7 +402,8 @@ def test_tenant_caller_cannot_self_declare_public():
 
 
 def test_enterprise_security_unknown_resource_denied_when_tenant_scoped():
-    sec = _sec({("work", "execute", "work")})  # no tenant registration
+    sec = _sec({("work", "execute", "work")})
+    sec.tenants.register_tenant("t1")  # tenant is known; the RESOURCE is not
     ctx = SecurityContext(_principal(caps=("work",), tenant="t1"))
     res = sec.authorize(ctx, action="execute", resource="work", require_tenant_scope=True)
     assert res.decision is Decision.DENY
@@ -400,9 +413,15 @@ def test_enterprise_security_unknown_resource_denied_when_tenant_scoped():
 def test_enterprise_security_public_resource_allowed():
     sec = _sec({("work", "execute", "work")})
     sec.tenants.register_public("work")
+    sec.tenants.register_tenant("t1")  # a registered tenant may read a public resource
     ctx = SecurityContext(_principal(caps=("work",), tenant="t1"))
     assert sec.authorize(ctx, action="execute", resource="work",
                          require_tenant_scope=True).allowed
+    # ... but an UNREGISTERED tenant cannot use the public resource to bypass
+    # tenant validation.
+    ctx2 = SecurityContext(_principal(name="mallory", caps=("work",), tenant="not-a-tenant"))
+    assert sec.authorize(ctx2, action="execute", resource="work",
+                         require_tenant_scope=True).decision is Decision.DENY
 
 
 def test_legacy_tenant_scope_fail_open_still_denied_for_unknown():

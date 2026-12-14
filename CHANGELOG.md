@@ -277,6 +277,45 @@ Agent Core / Enterprise integration (no new milestone). Reader:
   Full suite: 2409 passed / 15 skipped / 13 deselected / 1 pre-existing
   `textual` TUI failure.
 
+### Post-198 Tenant & Identity Security Hotfix
+
+Narrow, focused security remediation (PR #199) closing two gaps still reachable
+after the post-#197 hardening. Reader:
+`docs/architecture/post_197_security_runtime_hardening.md` (§ Post-198).
+
+- **P0 Tenant scope can no longer be bypassed by `require_tenant=False`.**
+  `EnterpriseSecurity.authorize` previously ran the tenant-scope checks only
+  `if require_tenant_scope and ctx.principal.tenant_id`, so a missing/empty
+  tenant skipped them entirely on the A2A/MCP path. Now `require_tenant_scope
+  =True` validates tenant identity independently: missing / empty /
+  whitespace-only tenant → deny (`missing_tenant`); **unregistered tenant** →
+  deny (`unknown_tenant`); unregistered resource → deny (`unknown_resource`);
+  wrong tenant → deny (`cross_tenant`). `TenantScoped` grows a known-tenant
+  registry: `register(resource, tenant)` marks its owner known, and
+  `register_tenant(tenant_id)` registers a tenant explicitly (needed for
+  tenants that only access public resources). A **public resource now requires
+  a registered tenant** and never bypasses tenant/principal validation.
+- **P0 A2A principal identity is mandatory.** `A2AAdapter.submit(peer, task,
+  *, principal, ...)` requires a valid authenticated `principal`: missing /
+  empty / whitespace-only id → deny (`identity_required`); normalized id not
+  equal to the registered `peer` → deny (`identity_mismatch`). Identity is
+  validated before any authorization or side effect; the removed
+  `allowed`/`authorized` booleans are not reintroduced.
+- **Authorization ordering / side-effect safety** — for A2A and MCP,
+  authorization completes before the inbox, tool execution or transport; a
+  denial never mutates protected state and never produces a fake success.
+- **Sync/async parity** — the shared A2A/MCP adapters are exercised through
+  both the sync `Agent` and `AsyncAgent` loops.
+- **Migration / compatibility** — `A2AAdapter.submit` now requires the
+  `principal` kwarg; tenant-scope enforcement now requires tenants to be
+  registered (implicitly or via `register_tenant`). Both are security-
+  motivated denials, documented in the migration section.
+- **Tests** — new `tests/test_post198_tenant_identity_security.py` (43):
+  EnterpriseSecurity tenant-scope matrix, A2A identity + tenant denials, MCP
+  tenant denials, denial-before-side-effect invariants, no caller-boolean
+  override, sync/async parity. Full suite: 2452 passed / 15 skipped / 13
+  deselected / 1 pre-existing `textual` TUI failure.
+
 ## [0.2.0] — 2026-08-24
 
 Stage 5 — Production readiness: closes the main feature gaps against the
